@@ -65,7 +65,7 @@ Example response:
     "received_hops": [],
     "provider_signals": {},
     "indicators": [],
-    "summary": "Header claims are parsed with trust labels; no authentication protocol was independently verified.",
+    "summary": "Available internet headers were parsed. SPF/DKIM/DMARC/ARC were not independently verified unless explicitly marked as verified.",
     "limitations": []
   },
   "sender_identity": {},
@@ -73,7 +73,10 @@ Example response:
   "attachment_findings": [],
   "checks_performed": ["Message classification", "URL extraction and heuristic inspection"],
   "checks_not_performed": [
-    "SPF, DKIM, DMARC, and ARC were not independently verified.",
+    "SPF was not independently verified: authoritative SMTP client IP, envelope MAIL FROM or HELO, and DNS evaluation inputs are unavailable.",
+    "DKIM was not independently verified: the exact complete signed message, canonicalization and signature checks, and selector DNS public key are unavailable.",
+    "DMARC was not independently evaluated: validated From identity, independently authenticated aligned SPF/DKIM identifiers, and applicable DNS policy are unavailable.",
+    "ARC was not independently verified: the complete ordered chain, exact message data, DNS keys, and cryptographic signatures were not validated.",
     "URL reputation and destination content were not checked.",
     "Attachment contents were not downloaded or scanned."
   ],
@@ -89,6 +92,26 @@ unknown; a valid but unconfigured service is an untrusted report. Trusted
 receiver reports still are not independent protocol verification. Attachment
 findings describe metadata only and never mean that an attachment was clean or
 scanned. No-links-found results do not assess attachments or overall safety.
+
+No real captured message headers or `.eml` fixtures were present when this
+configuration was reviewed. The `mx.example` values in examples are
+illustrative only; no provider authserv-id is assumed or trusted by default.
+Obtain the exact authserv-id from a message delivered through the target
+deployment, confirm the provider's handling of attacker-supplied
+Authentication-Results fields and the API's trust boundary, then configure:
+
+```text
+TRUSTED_AUTH_SERVERS=<exact-confirmed-authserv-id>
+AUTH_RESULTS_PROVENANCE_ESTABLISHED=true
+TRUSTED_RECEIVING_HOPS=<exact-confirmed-receiving-by-hosts>
+RECEIVED_HOPS_PROVENANCE_ESTABLISHED=true
+```
+
+Leave the provenance flag unset/false and trusted lists empty until both the
+identifier and boundary are confirmed. A configured exact ID by itself is not
+proof that the report is genuine. Microsoft provider fields require a separate
+operator-established boundary using
+`MICROSOFT_HEADERS_PROVENANCE_ESTABLISHED=true`.
 
 ### Header-only analysis
 
@@ -108,13 +131,23 @@ access is restricted to that verified flow. CORS is not authentication; do
 not enable this flag on an internet-facing, unauthenticated API. The client
 cannot assert provenance. Without both conditions, a reported pass remains
 `untrusted_report`. Configure trusted Received `by` hosts using
-`TRUSTED_RECEIVING_HOPS`.
+`TRUSTED_RECEIVING_HOPS`; a hop is labeled trusted only when
+`RECEIVED_HOPS_PROVENANCE_ESTABLISHED=true` also confirms that the configured
+mail boundary adds and preserves those fields.
 
 Provider-specific Microsoft fields remain untrusted unless the deployment
 operator sets `MICROSOFT_HEADERS_PROVENANCE_ESTABLISHED=true` for a verified
 mail-handling environment with the same trusted API and message provenance
 controls. Never set provenance flags based only on an authserv-id or a header
 value.
+
+The Outlook client supplies internet headers through Office.js and supplies
+body text separately; it does not supply the exact complete signed MIME bytes
+needed for DKIM/ARC cryptographic validation. The service parses and reports
+header claims. SPF, DKIM, DMARC, and ARC are not independently verified by this
+implementation; each response gives the specific missing inputs. Received
+fields are untrusted routing claims, not proof of sender identity. Recipient
+header values and raw Received lines are omitted from API responses.
 
 Set `CORS_ORIGINS` to a comma-separated list of exact HTTPS taskpane origins.
 The default allows only localhost development origins; production must
@@ -143,6 +176,7 @@ malformed/oversized/missing headers, model-artifact failures, compatibility
 routes, combined output, and risk/attachment limitations.
 
 The implementation parses selected RFC 5322/8601/7208/6376/9989/8617
-structures. It does not independently verify SPF, DKIM, DMARC, or ARC; does not
-fetch DNS keys/policies; does not use a public-suffix database; and does not
-scan attachment contents or check URL reputation. It is not RFC certified.
+structures. It compares normalized full domains, not organizational domains;
+does not use a public-suffix database or a Unicode-confusable algorithm; does
+not fetch DNS keys/policies; and does not scan attachment contents or check
+URL reputation. It is not RFC certified.

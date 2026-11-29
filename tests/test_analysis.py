@@ -16,6 +16,7 @@ def settings(**overrides):
         "trusted_auth_servers": frozenset(),
         "trusted_receiving_hops": frozenset(),
         "auth_results_provenance_established": False,
+        "received_hops_provenance_established": False,
         "microsoft_headers_provenance_established": False,
     }
     values.update(overrides)
@@ -116,6 +117,33 @@ def test_authentication_results_parse_authserv_and_method_clauses_independently(
     assert parsed.dmarc.reported_results[0]["authserv_id"] == "mx.example"
 
 
+def test_authserv_version_and_duplicate_authentication_results_are_distinct():
+    raw = (
+        "Authentication-Results: MX.EXAMPLE. 1; spf=pass smtp.mailfrom=example.com\r\n"
+        "Authentication-Results: other.example; spf=fail smtp.mailfrom=other.example\r\n"
+        "Authentication-Results: mx.example;\r\n"
+        "\tdkim=pass header.d=example.com header.s=one\r\n"
+    )
+    parsed = analyze_headers(
+        raw,
+        settings(
+            trusted_auth_servers=frozenset({"mx.example"}),
+            auth_results_provenance_established=True,
+        ),
+    )
+
+    assert len(parsed.authentication_results) == 3
+    assert parsed.authentication_results[0].authserv_id == "mx.example"
+    assert parsed.authentication_results[0].version == "1"
+    assert parsed.authentication_results[0].methods[0].status == "trusted_report"
+    assert parsed.authentication_results[1].authserv_id == "other.example"
+    assert parsed.authentication_results[2].authserv_id == "mx.example"
+    assert parsed.authentication_results[2].methods[0].status == "trusted_report"
+    assert [item["result"] for item in parsed.spf.reported_results] == ["pass", "fail"]
+    assert parsed.spf.result == "conflicting"
+    assert any(item.code == "CONFLICTING_SPF_REPORTS" for item in parsed.indicators)
+
+
 def test_spf_clause_cannot_become_authserv_id_for_dkim_or_dmarc():
     parsed = analyze_headers(
         "Authentication-Results: spf=pass smtp.mailfrom=sender@example.com; "
@@ -135,6 +163,17 @@ def test_spf_clause_cannot_become_authserv_id_for_dkim_or_dmarc():
     assert parsed.spf.reported_results[0]["authserv_id"] == ""
     assert parsed.dkim.reported_results[0]["authserv_id"] == ""
     assert parsed.dmarc.reported_results[0]["authserv_id"] == ""
+
+
+def test_method_versions_are_retained_without_changing_method_identity():
+    parsed = analyze_headers(
+        "Authentication-Results: mx.example; spf/1=pass smtp.mailfrom=sender@example.com",
+        settings(),
+    )
+    method = parsed.authentication_results[0].methods[0]
+    assert method.method == "spf"
+    assert method.method_version == "1"
+    assert parsed.spf.reported_results[0]["method_version"] == "1"
 
 
 @pytest.mark.parametrize("clause", ["spf=pass!", "spf=pass invalid-tail"])
@@ -219,7 +258,7 @@ def test_metadata_only_attachments_are_never_reported_as_scanned():
     attachment = result.attachment_findings[0]
     assert attachment.status == "metadata_only"
     assert "not scanned" in attachment.reasons[0]
-    assert any("not a content scan" in item for item in result.checks_performed)
+    assert any("contents were not scanned" in item for item in result.checks_performed)
     assert "Attachment contents were not downloaded or scanned." in result.checks_not_performed
     assert "Attachment contents were not downloaded or scanned." in result.limitations
 
@@ -269,17 +308,103 @@ def test_received_spf_duplicate_fields_identity_and_privacy():
             trusted_auth_servers=frozenset({"mx.example"}),
             trusted_receiving_hops=frozenset({"mx.example"}),
             auth_results_provenance_established=True,
+            received_hops_provenance_established=True,
         ),
     )
     assert parsed.spf.received_spf[0]["result"] == "softfail"
     assert "smtp.rcptto" not in str(parsed.model_dump())
-    assert parsed.received_hops[0]["trust"] == "trusted_infrastructure"
+    assert parsed.received_hops[0]["trust"] == "trusted_report"
     assert "private-recipient" not in str(parsed.model_dump())
     assert any(item.code == "DUPLICATE_SINGLETON_HEADERS" for item in parsed.indicators)
     assert any(item.code == "SENDER_FROM_DOMAIN_MISMATCH" for item in parsed.indicators)
     assert any(item.code == "REPLY_TO_FROM_DOMAIN_MISMATCH" for item in parsed.indicators)
     assert any(item.code == "RETURN_PATH_FROM_DOMAIN_MISMATCH" for item in parsed.indicators)
     assert "raw" not in parsed.received_hops[0]
+
+
+def test_received_hop_is_not_trusted_without_provenance_configuration():
+    parsed = analyze_headers(
+        "Received: from sender.example by mx.example with ESMTP; "
+        "Tue, 1 Jan 2024 10:00:00 +0000",
+        settings(trusted_receiving_hops=frozenset({"mx.example"})),
+    )
+    assert parsed.received_hops[0]["trust"] == "untrusted_report"
+
+
+def test_identity_recipient_counts_metadata_and_received_ip_classification():
+    parsed = analyze_headers(
+        "From: Sender <sender@example.com>\r\n"
+        "Reply-To: Support <help@elsewhere.example>\r\n"
+        "To: Private <private@example.net>\r\n"
+        "Cc: Other <other@example.org>\r\n"
+        "Bcc: Hidden <hidden@example.org>\r\n"
+        "Delivered-To: private@example.net\r\n"
+        "X-Original-To: private@example.net\r\n"
+        "Resent-From: Relay <relay@example.org>\r\n"
+        "Resent-To: private@example.net\r\n"
+        "Resent-Date: Fri, 21 Nov 1997 09:55:06 -0600\r\n"
+        "Resent-Message-ID: <resent@example.com>\r\n"
+        "Date: Fri, 21 Nov 1997 09:55:06 -0600\r\n"
+        "Message-ID: <message@example.com>\r\n"
+        "In-Reply-To: <previous@example.com>\r\n"
+        "References: <one@example.com> <two@example.com>\r\n"
+        "MIME-Version: 1.0\r\n"
+        'Content-Type: text/plain; charset="utf-8"\r\n'
+        "Content-Transfer-Encoding: quoted-printable\r\n"
+        'Content-Disposition: inline; filename="body.txt"\r\n'
+        "User-Agent: Example Mailer\r\n"
+        "X-Mailer: Example Client\r\n"
+        "Received: from sender.example (10.2.3.4) by mx.example with ESMTP id trace-1 for <private@example.net>; Fri, 21 Nov 1997 16:00:00 +0000\r\n"
+        "Received: from mx.example (203.0.113.8) by final.example with ESMTP id trace-2; Fri, 21 Nov 1997 16:01:00 +0000\r\n",
+        settings(
+            trusted_receiving_hops=frozenset({"mx.example"}),
+            received_hops_provenance_established=True,
+        ),
+    )
+
+    assert parsed.message_metadata["date_status"] == "parsed"
+    assert parsed.message_metadata["message_id_status"] == "parsed"
+    assert parsed.message_metadata["resent_date_status"] == "parsed"
+    assert parsed.message_metadata["resent_message_id"] == ["<resent@example.com>"]
+    assert parsed.message_metadata["content_type"]["mime_type"] == "text/plain"
+    assert parsed.message_metadata["content_transfer_encoding"] == "quoted-printable"
+    assert parsed.message_metadata["user_agent"] == "Example Mailer"
+    assert parsed.normalized_identity["addresses"]["reply_to"]["domain"] == "elsewhere.example"
+    assert parsed.normalized_identity["resent_from"][0]["address"] == "relay@example.org"
+    assert parsed.addressing["recipient_fields"]["to"]["mailbox_count"] == 1
+    assert parsed.addressing["recipient_fields"]["bcc"]["field_count"] == 1
+    assert parsed.received_hops[0]["recipient_routing_present"] is True
+    assert parsed.received_hops[0]["ip_addresses"][0]["status"] == "private"
+    assert parsed.message_metadata["in_reply_to"] == ["<previous@example.com>"]
+    assert parsed.message_metadata["references"] == [
+        "<one@example.com>",
+        "<two@example.com>",
+    ]
+    assert parsed.received_hops[1]["ip_addresses"][0]["status"] == "reserved"
+    assert parsed.received_hops[0]["trust"] == "trusted_report"
+    assert parsed.received_hops[1]["trust"] == "untrusted_report"
+    serialized = str(parsed.model_dump())
+    assert "private@example.net" not in serialized
+    assert "hidden@example.org" not in serialized
+
+
+def test_microsoft_fields_are_contextual_and_default_untrusted():
+    parsed = analyze_headers(
+        "X-MS-Exchange-Organization-SCL: 5\r\n"
+        "X-MS-Exchange-Organization-AuthAs: Anonymous\r\n"
+        "X-MS-Exchange-Organization-AuthSource: edge.example\r\n"
+        "X-MS-Exchange-Organization-Network-Message-Id: trace-id\r\n"
+        "X-MS-Exchange-Cross-Tenant-Id: tenant-id\r\n"
+        "X-Microsoft-Antispam: BCL:7; PCL:4\r\n",
+        settings(),
+    )
+    assert parsed.provider_signals["status"] == "untrusted_report"
+    assert parsed.provider_signals["signals"]["AuthAs"] == ["Anonymous"]
+    assert parsed.provider_signals["signals"]["AuthSource"] == ["edge.example"]
+    assert parsed.provider_signals["signals"]["network_message_id"] == ["trace-id"]
+    assert parsed.provider_signals["signals"]["CrossTenantId"] == ["tenant-id"]
+    assert parsed.provider_signals["signals"]["BCL"] == ["7"]
+    assert parsed.provider_signals["signals"]["PCL"] == ["4"]
 
 
 def test_arc_provider_fields_and_no_policy_lookup():
@@ -298,7 +423,7 @@ def test_arc_provider_fields_and_no_policy_lookup():
     assert parsed.dmarc.independently_verified is False
     assert parsed.arc.chain[0]["authentication_results"]["reported_results"][0]["result"] == "pass"
     assert parsed.provider_signals["status"] == "untrusted_report"
-    assert parsed.provider_signals["signals"]["BCL"] == "7"
+    assert parsed.provider_signals["signals"]["BCL"] == ["7"]
 
 
 def test_malformed_and_oversized_headers_are_partial():
@@ -350,6 +475,13 @@ def test_combined_api_response_and_model_details_are_private(client):
     assert data["ml_classification"]["status"] == "completed"
     assert data["url_analysis"]["url_count"] == 1
     assert data["header_analysis"]["spf"]["status"] == "untrusted_report"
+    assert "Available internet headers were parsed." in data["checks_performed"]
+    assert "not independently verified" in " ".join(
+        data["checks_not_performed"][:4]
+    ).lower()
+    assert "DMARC was not independently evaluated" in " ".join(
+        data["checks_not_performed"]
+    )
     assert data["attachment_findings"][0]["filename"] == "report.pdf"
     public_json = response.text.lower()
     assert "tf-idf" not in public_json
@@ -376,6 +508,10 @@ def test_versioned_headers_health_and_compatibility_contracts(client):
     )
     assert headers.status_code == 200
     assert headers.json()["spf"]["status"] == "untrusted_report"
+    assert headers.json()["summary"] == (
+        "Available internet headers were parsed. "
+        "SPF/DKIM/DMARC/ARC were not independently verified unless explicitly marked as verified."
+    )
     oversized = client.post(
         "/api/v1/analyze/headers",
         json={"headers": "X-Test: " + ("private-marker" * 20_000)},

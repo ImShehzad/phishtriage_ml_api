@@ -44,18 +44,24 @@ class Indicator(APIModel):
 
 class ReportedMethod(APIModel):
     method: str
+    method_version: Optional[str] = None
     result: str
     reason: Optional[str] = None
     properties: dict[str, str] = Field(default_factory=dict)
     status: CheckStatus
+    report_state: Literal["parsed"] = "parsed"
+    independently_verified: bool = False
 
 
 class AuthenticationResult(APIModel):
     authserv_id: str
     status: CheckStatus
     source: str
+    version: Optional[str] = None
     methods: list[ReportedMethod] = Field(default_factory=list)
     malformed: bool = False
+    report_state: Literal["parsed"] = "parsed"
+    independently_verified: bool = False
 
 
 class SPFAnalysis(APIModel):
@@ -64,6 +70,7 @@ class SPFAnalysis(APIModel):
     reported_results: list[dict[str, Any]] = Field(default_factory=list)
     received_spf: list[dict[str, Any]] = Field(default_factory=list)
     independently_verified: bool = False
+    verification_status: Literal["not_performed", "independently_verified"] = "not_performed"
 
 
 class DKIMSignature(APIModel):
@@ -71,6 +78,7 @@ class DKIMSignature(APIModel):
     status: CheckStatus = "not_available"
     verification: str = "not_performed"
     limitations: list[str] = Field(default_factory=list)
+    malformed: bool = False
 
 
 class DKIMAnalysis(APIModel):
@@ -78,6 +86,7 @@ class DKIMAnalysis(APIModel):
     signatures: list[DKIMSignature] = Field(default_factory=list)
     reported_results: list[dict[str, Any]] = Field(default_factory=list)
     independently_verified: bool = False
+    verification_status: Literal["not_performed", "independently_verified"] = "not_performed"
 
 
 class DMARCAnalysis(APIModel):
@@ -87,6 +96,7 @@ class DMARCAnalysis(APIModel):
     policy: Optional[str] = None
     alignment: Optional[dict[str, Any]] = None
     independently_verified: bool = False
+    verification_status: Literal["not_performed", "independently_verified"] = "not_performed"
 
 
 class ARCAnalysis(APIModel):
@@ -94,16 +104,21 @@ class ARCAnalysis(APIModel):
     status: CheckStatus
     chain: list[dict[str, Any]] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
+    independently_verified: bool = False
+    verification_status: Literal["not_performed", "independently_verified"] = "not_performed"
 
 
 class HeaderAnalysis(APIModel):
     status: Literal["completed", "partial", "failed"]
+    headers_present: bool = False
     authentication_results: list[AuthenticationResult] = Field(default_factory=list)
     spf: SPFAnalysis
     dkim: DKIMAnalysis
     dmarc: DMARCAnalysis
     arc: ARCAnalysis
     normalized_identity: dict[str, Any] = Field(default_factory=dict)
+    addressing: dict[str, Any] = Field(default_factory=dict)
+    message_metadata: dict[str, Any] = Field(default_factory=dict)
     received_hops: list[dict[str, Any]] = Field(default_factory=list)
     provider_signals: dict[str, Any] = Field(default_factory=dict)
     indicators: list[Indicator] = Field(default_factory=list)

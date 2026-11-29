@@ -4,11 +4,17 @@ from pathlib import Path
 
 
 def _csv_setting(name: str, default: str = "") -> frozenset[str]:
-    return frozenset(
-        value.strip().lower()
-        for value in os.getenv(name, default).split(",")
-        if value.strip()
-    )
+    normalized = set()
+    for raw_value in os.getenv(name, default).split(","):
+        value = raw_value.strip().lower().rstrip(".")
+        if not value:
+            continue
+        try:
+            value = value.encode("idna").decode("ascii")
+        except UnicodeError as error:
+            raise ValueError(f"{name} contains an invalid internationalized host ID.") from error
+        normalized.add(value)
+    return frozenset(normalized)
 
 
 def _bool_setting(name: str) -> bool:
@@ -22,6 +28,7 @@ class Settings:
     trusted_auth_servers: frozenset[str]
     trusted_receiving_hops: frozenset[str]
     auth_results_provenance_established: bool
+    received_hops_provenance_established: bool
     microsoft_headers_provenance_established: bool
 
 
@@ -43,6 +50,9 @@ def get_settings() -> Settings:
         trusted_receiving_hops=_csv_setting("TRUSTED_RECEIVING_HOPS"),
         auth_results_provenance_established=_bool_setting(
             "AUTH_RESULTS_PROVENANCE_ESTABLISHED"
+        ),
+        received_hops_provenance_established=_bool_setting(
+            "RECEIVED_HOPS_PROVENANCE_ESTABLISHED"
         ),
         microsoft_headers_provenance_established=_bool_setting(
             "MICROSOFT_HEADERS_PROVENANCE_ESTABLISHED"

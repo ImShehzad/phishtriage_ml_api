@@ -131,23 +131,31 @@ def analyze_email(
         )
 
     checks_performed = ["URL extraction and heuristic inspection"]
-    checks_not_performed = [
-        "SPF, DKIM, DMARC, and ARC were not independently verified.",
-        "URL reputation and destination content were not checked.",
-        "Attachment contents were not downloaded or scanned.",
-    ]
+    checks_not_performed = list(headers.limitations[:4])
     if ml_status == "completed":
         checks_performed.append("Message classification")
     else:
         checks_not_performed.append("Message classification was not completed.")
-    if request.headers:
-        checks_performed.append("Available internet headers and reported authentication claims were parsed")
+    if headers.headers_present:
+        checks_performed.append("Available internet headers were parsed.")
+    elif request.headers:
+        checks_not_performed.append(
+            "Supplied internet header data contained no parseable fields."
+        )
     else:
-        checks_not_performed.append("Internet headers were not available for parsing.")
+        checks_not_performed.append(
+            "Internet headers were not returned by Office.js; no header parsing was possible."
+        )
     if attachments:
-        checks_performed.append("Attachment metadata was reviewed; this is not a content scan")
+        checks_performed.append("Attachment metadata was reviewed; contents were not scanned.")
     else:
         checks_not_performed.append("Attachment metadata was not available.")
+    checks_not_performed.extend([
+        "URL reputation and destination content were not checked.",
+        "Attachment contents were not downloaded or scanned.",
+    ])
+    checks_performed = list(dict.fromkeys(checks_performed))
+    checks_not_performed = list(dict.fromkeys(checks_not_performed))
     return EmailAnalysisResponse(
         status=status,
         verdict=verdict,
