@@ -1,0 +1,263 @@
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings
+from app.main import app
+from app.schemas.analysis import EmailAnalysisRequest
+from app.services.analysis_service import analyze_email
+from app.services.header_analysis import analyze_headers
+from app.services.model_service import ModelService
+
+
+def settings(**overrides):
+    values = {
+        "model_dir": None,
+        "cors_origins": ("https://localhost:3000",),
+        "trusted_auth_servers": frozenset(),
+        "trusted_receiving_hops": frozenset(),
+        "auth_results_provenance_established": False,
+        "microsoft_headers_provenance_established": False,
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+@pytest.fixture(scope="module")
+def client():
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def test_authentication_results_trust_requires_operator_provenance():
+    raw = (
+        "Authentication-Results: mx.example; spf=pass smtp.mailfrom=sender@example.com; "
+        "dkim=pass header.d=example.com; dmarc=pass header.from=example.com\r\n"
+    )
+    trusted_settings = settings(
+        trusted_auth_servers=frozenset({"mx.example"}),
+        auth_results_provenance_established=True,
+    )
+    trusted = analyze_headers(raw, trusted_settings)
+    assert trusted.spf.status == "trusted_report"
+    assert trusted.spf.result == "pass"
+    assert trusted.dkim.reported_results[0]["status"] == "trusted_report"
+    assert trusted.dmarc.result == "pass"
+    assert trusted.dmarc.independently_verified is False
+
+    forged_settings = settings(
+        trusted_auth_servers=frozenset({"mx.example"}),
+        auth_results_provenance_established=False,
+    )
+    forged = analyze_headers(raw.replace("mx.example", "forged.example"), forged_settings)
+    assert forged.spf.status == "untrusted_report"
+    assert forged.spf.result == "pass"
+    assert forged.spf.independently_verified is False
+
+
+def test_authserv_exact_match_and_empty_trust_list():
+    raw = "Authentication-Results: mx.example.attacker; spf=pass"
+    result = analyze_headers(
+        raw,
+        settings(
+            trusted_auth_servers=frozenset({"mx.example"}),
+            auth_results_provenance_established=True,
+        ),
+    )
+    assert result.spf.status == "untrusted_report"
+    assert analyze_headers(
+        raw.replace("mx.example.attacker", "mx.example"),
+        settings(trusted_auth_servers=frozenset(), auth_results_provenance_established=True),
+    ).spf.status == "untrusted_report"
+
+
+@pytest.mark.parametrize(
+    "spf_result",
+    ["pass", "fail", "softfail", "neutral", "none", "temperror", "permerror"],
+)
+def test_spf_reported_results_remain_reported(spf_result):
+    parsed = analyze_headers(
+        f"Authentication-Results: unauthenticated.example; spf={spf_result} smtp.helo=mail.example",
+        settings(),
+    )
+    assert parsed.spf.result == spf_result
+    assert parsed.spf.status == "untrusted_report"
+    assert parsed.spf.independently_verified is False
+
+
+def test_dkim_multiple_signatures_conflicts_and_no_verification():
+    parsed = analyze_headers(
+        "Authentication-Results: mx.example; dkim=pass header.d=example.com; "
+        "dkim=fail header.d=other.example\r\n"
+        "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple; d=example.com; s=one; h=from; bh=abc; b=sig\r\n"
+        "DKIM-Signature: v=1; a=rsa-sha256; d=other.example; s=two\r\n",
+        settings(),
+    )
+    assert len(parsed.dkim.signatures) == 2
+    assert parsed.dkim.signatures[0].tags["s"] == "one"
+    assert parsed.dkim.signatures[0].status == "not_available"
+    assert [item["result"] for item in parsed.dkim.reported_results] == ["pass", "fail"]
+    assert parsed.dkim.independently_verified is False
+
+
+def test_received_spf_duplicate_fields_identity_and_privacy():
+    parsed = analyze_headers(
+        "From: Sender <sender@example.com>\r\n"
+        "From: Duplicate <dupe@example.net>\r\n"
+        "Sender: Relay <relay@relay.example>\r\n"
+        "Reply-To: Help <help@elsewhere.example>\r\n"
+        "Return-Path: <bounce@return.example>\r\n"
+        "Authentication-Results: mx.example; spf=pass smtp.rcptto=private-recipient@example.com\r\n"
+        "Received-SPF: softfail receiver=mx.example client-ip=203.0.113.8 envelope-from=return@example.org helo=sender.example\r\n"
+        "Received: from sender.example (203.0.113.8)\r\n"
+        " by mx.example with ESMTP id trace-1 for <private-recipient@example.com>; Tue, 1 Jan 2024 10:00:00 +0000\r\n"
+        "To: Private <private-recipient@example.com>\r\n",
+        settings(
+            trusted_auth_servers=frozenset({"mx.example"}),
+            trusted_receiving_hops=frozenset({"mx.example"}),
+            auth_results_provenance_established=True,
+        ),
+    )
+    assert parsed.spf.received_spf[0]["result"] == "softfail"
+    assert "smtp.rcptto" not in str(parsed.model_dump())
+    assert parsed.received_hops[0]["trust"] == "trusted_infrastructure"
+    assert "private-recipient" not in str(parsed.model_dump())
+    assert any(item.code == "DUPLICATE_SINGLETON_HEADERS" for item in parsed.indicators)
+    assert any(item.code == "SENDER_FROM_DOMAIN_MISMATCH" for item in parsed.indicators)
+    assert any(item.code == "REPLY_TO_FROM_DOMAIN_MISMATCH" for item in parsed.indicators)
+    assert any(item.code == "RETURN_PATH_FROM_DOMAIN_MISMATCH" for item in parsed.indicators)
+    assert "raw" not in parsed.received_hops[0]
+
+
+def test_arc_provider_fields_and_no_policy_lookup():
+    parsed = analyze_headers(
+        "ARC-Authentication-Results: i=1; mx.example; dmarc=pass\r\n"
+        "ARC-Message-Signature: i=1; a=rsa-sha256; d=example.com; s=arc\r\n"
+        "ARC-Seal: i=1; a=rsa-sha256; d=example.com; s=arc\r\n"
+        "X-MS-Exchange-Organization-SCL: 5\r\n"
+        "X-Microsoft-Antispam: BCL:7; rules\r\n",
+        settings(),
+    )
+    assert parsed.arc.present is True
+    assert parsed.arc.status == "unknown"
+    assert parsed.dmarc.result == "missing"
+    assert parsed.dmarc.policy is None
+    assert parsed.dmarc.independently_verified is False
+    assert parsed.arc.chain[0]["authentication_results"]["reported_results"][0]["result"] == "pass"
+    assert parsed.provider_signals["status"] == "untrusted_report"
+    assert parsed.provider_signals["signals"]["BCL"] == "7"
+
+
+def test_malformed_and_oversized_headers_are_partial():
+    result = analyze_headers(
+        "From: invalid\r\nDate: not-a-date\r\nMessage-ID: broken\r\n" + ("Z" * 270_000),
+        settings(),
+    )
+    codes = {indicator.code for indicator in result.indicators}
+    assert result.status == "partial"
+    assert "MALFORMED_FROM" in codes
+    assert "MALFORMED_DATE" in codes
+    assert "MALFORMED_MESSAGE_ID" in codes
+    assert any("size or field limit" in limitation for limitation in result.limitations)
+
+
+def test_missing_headers_return_unknown_not_pass():
+    result = analyze_headers("", settings())
+    assert result.status == "partial"
+    assert result.spf.result == "missing"
+    assert result.spf.status == "not_available"
+    assert result.dkim.status == "not_available"
+    assert result.dmarc.result == "missing"
+    assert result.dmarc.status == "not_available"
+    assert result.arc.status == "not_available"
+
+
+def test_missing_model_artifacts_are_explicit(tmp_path):
+    service = ModelService(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        service.load()
+    assert service.loaded is False
+
+
+def test_combined_api_response_and_model_details_are_private(client):
+    response = client.post(
+        "/api/v1/analyze/email",
+        json={
+            "subject": "Notice",
+            "body": "Please review https://example.com",
+            "sender": "sender@example.com",
+            "headers": "From: sender@example.com\r\nAuthentication-Results: forged.example; spf=pass",
+            "attachments": [{"name": "report.pdf", "size": 20, "content_type": "application/pdf"}],
+        },
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["verdict"] in {"suspicious", "review", "no_obvious_signals", "unknown"}
+    assert "risk_level" in data
+    assert data["ml_classification"]["status"] == "completed"
+    assert data["url_analysis"]["url_count"] == 1
+    assert data["header_analysis"]["spf"]["status"] == "untrusted_report"
+    assert data["attachment_findings"][0]["filename"] == "report.pdf"
+    public_json = response.text.lower()
+    assert "tf-idf" not in public_json
+    assert "linear svm" not in public_json
+    assert "decision_score" not in public_json
+    assert "model_path" not in public_json
+
+
+def test_versioned_headers_health_and_compatibility_contracts(client):
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json() == {"status": "healthy", "model_loaded": True}
+    loaded_service = app.state.model_service
+    app.state.model_service = None
+    try:
+        degraded = client.get("/health")
+        assert degraded.json() == {"status": "degraded", "model_loaded": False}
+    finally:
+        app.state.model_service = loaded_service
+
+    headers = client.post(
+        "/api/v1/analyze/headers",
+        json={"headers": "Authentication-Results: fake.example; spf=pass"},
+    )
+    assert headers.status_code == 200
+    assert headers.json()["spf"]["status"] == "untrusted_report"
+    oversized = client.post(
+        "/api/v1/analyze/headers",
+        json={"headers": "X-Test: " + ("private-marker" * 20_000)},
+    )
+    assert oversized.status_code == 422
+    assert "private-marker" not in oversized.text
+    compatibility = client.post("/predict", json={"subject": "Hi", "body": "Text"})
+    assert compatibility.status_code == 200
+    assert "model" not in compatibility.json()
+    assert "decision_score" not in compatibility.json()
+    text = client.post("/predict-text", content="Text", headers={"Content-Type": "text/plain"})
+    assert text.status_code == 200
+
+
+def test_combined_analysis_without_model_is_explicit():
+    result = analyze_email(
+        EmailAnalysisRequest(subject="Example", body="A message"),
+        None,
+        settings(),
+    )
+    assert result.status == "partial"
+    assert result.ml_classification.status == "not_available"
+    assert result.ml_classification.prediction is None
+
+
+def test_review_summary_does_not_invent_url_or_attachment_signals():
+    class BorderlineBenignModel:
+        loaded = True
+
+        def predict(self, subject, body):
+            return "BENIGN", 0.0
+
+    result = analyze_email(
+        EmailAnalysisRequest(subject="Notice", body="Text"),
+        BorderlineBenignModel(),
+        settings(),
+    )
+    assert result.risk_level == "MEDIUM"
+    assert "URL or attachment indicators" not in result.summary
