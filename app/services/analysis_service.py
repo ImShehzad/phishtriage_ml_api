@@ -13,7 +13,6 @@ from app.services.url_analysis import analyze_urls
 
 
 logger = logging.getLogger(__name__)
-RISK_ORDER = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
 REVIEWABLE_EXTENSIONS = {
     ".bat", ".cmd", ".com", ".exe", ".hta", ".iso", ".jar",
     ".js", ".lnk", ".msi", ".ps1", ".scr", ".vbs",
@@ -31,11 +30,11 @@ def _attachment_findings(request: EmailAnalysisRequest) -> list[AttachmentFindin
             extension=extension,
             size=attachment.size,
             content_type=attachment.content_type[:200],
-            status="review" if risky else "no_obvious_signal",
+            status="review" if risky else "metadata_only",
             reasons=(
                 ["File type can contain executable or active content; file contents were not scanned."]
                 if risky
-                else ["Only Office.js attachment metadata was available; file contents were not scanned."]
+                else ["Only attachment metadata was available; file contents were not scanned."]
             ),
         ))
     return findings
@@ -109,16 +108,46 @@ def analyze_email(
         else "completed"
     )
     if verdict == "suspicious":
-        summary = "Review recommended: the classifier or other available signals indicate potential risk."
+        summary = (
+            "Overall assessment: suspicious based on the model classification and available message "
+            "signals. The model classification is separate from this assessment."
+        )
     elif verdict == "review":
-        summary = "Review recommended based on the available classification, URL, and attachment signals."
+        summary = (
+            "Overall assessment: review recommended based on the available checks. "
+            f"Model classification: {prediction or 'not available'}. "
+            "Review URL and attachment metadata separately; attachment contents were not scanned."
+        )
     elif verdict == "no_obvious_signals":
-        summary = "No major signals were identified by the available checks; this does not guarantee safety."
+        summary = (
+            f"Model classification: {prediction}. Overall assessment: LOW based on available checks; "
+            "no major indicators were found. "
+            "This is not a guarantee of safety, and attachment contents were not scanned."
+        )
     else:
-        summary = "A complete assessment was not available; review the reported limitations."
+        summary = (
+            "Overall assessment is unavailable or incomplete. Review the available model "
+            "classification separately and consider the limitations below."
+        )
 
-    limitations.append("Attachment contents were not downloaded or scanned.")
-    limitations.append("URL reputation and destination content were not checked.")
+    checks_performed = ["URL extraction and heuristic inspection"]
+    checks_not_performed = [
+        "SPF, DKIM, DMARC, and ARC were not independently verified.",
+        "URL reputation and destination content were not checked.",
+        "Attachment contents were not downloaded or scanned.",
+    ]
+    if ml_status == "completed":
+        checks_performed.append("Message classification")
+    else:
+        checks_not_performed.append("Message classification was not completed.")
+    if request.headers:
+        checks_performed.append("Available internet headers and reported authentication claims were parsed")
+    else:
+        checks_not_performed.append("Internet headers were not available for parsing.")
+    if attachments:
+        checks_performed.append("Attachment metadata was reviewed; this is not a content scan")
+    else:
+        checks_not_performed.append("Attachment metadata was not available.")
     return EmailAnalysisResponse(
         status=status,
         verdict=verdict,
@@ -136,5 +165,7 @@ def analyze_email(
         },
         routing_indicators=headers.received_hops,
         attachment_findings=attachments,
-        limitations=list(dict.fromkeys(limitations)),
+        limitations=list(dict.fromkeys(limitations + checks_not_performed)),
+        checks_performed=checks_performed,
+        checks_not_performed=checks_not_performed,
     )

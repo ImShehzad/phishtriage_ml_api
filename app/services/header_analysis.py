@@ -21,10 +21,18 @@ from app.schemas.analysis import (
 MAX_HEADER_BYTES = 262_144
 MAX_HEADER_FIELDS = 500
 AUTH_METHOD_RE = re.compile(
-    r"(?:^|;)\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*([A-Za-z][A-Za-z0-9_-]*)"
+    r"^\s*([A-Za-z][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?)"
+    r"\s*=\s*([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)\b(.*)$",
+    re.IGNORECASE,
+)
+AUTH_CLAUSE_TAIL_RE = re.compile(
+    r"(?:\s+[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z][A-Za-z0-9_-]*)*\s*=\s*"
+    r"(?:\"(?:\\.|[^\"\\])*\"|[^\s;()]+))*\s*",
+    re.IGNORECASE,
 )
 PROPERTY_RE = re.compile(
-    r"\b((?:smtp|header)\.[A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:\"([^\"]*)\"|([^\s;()]+))",
+    r"\b((?:smtp|header|policy)\.[A-Za-z][A-Za-z0-9_-]*)\s*=\s*"
+    r"(?:\"((?:\\.|[^\"\\])*)\"|([^\s;()]+))",
     re.IGNORECASE,
 )
 ALLOWED_AUTH_PROPERTIES = {
@@ -33,7 +41,16 @@ ALLOWED_AUTH_PROPERTIES = {
     "header.from",
     "header.d",
     "header.i",
+    "header.s",
+    "header.a",
+    "policy.dmarc",
 }
+AUTH_SERV_ID_RE = re.compile(
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?"
+    r"|\[(?:IPv6:)?[0-9A-Fa-f:.]+\]",
+    re.IGNORECASE,
+)
 RECEIVED_IP_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:\d{1,3}\.){3}\d{1,3}|"
     r"(?<![A-Za-z0-9])(?:[0-9A-Fa-f]*:){2,}[0-9A-Fa-f:.]*"
@@ -118,6 +135,8 @@ def parse_address(value: str) -> dict[str, Any]:
 
 
 def _report_status(authserv_id: str, settings: Settings) -> str:
+    if not authserv_id:
+        return "unknown"
     if (
         settings.auth_results_provenance_established
         and authserv_id.lower() in settings.trusted_auth_servers
@@ -128,10 +147,81 @@ def _report_status(authserv_id: str, settings: Settings) -> str:
 
 def _properties(value: str) -> dict[str, str]:
     return {
-        match.group(1).lower(): (match.group(2) or match.group(3)).strip()
+        match.group(1).lower(): re.sub(
+            r"\\(.)", r"\1", match.group(2) if match.group(2) is not None else match.group(3)
+        ).strip()
         for match in PROPERTY_RE.finditer(value)
         if match.group(1).lower() in ALLOWED_AUTH_PROPERTIES
     }
+
+
+def _strip_comments(value: str) -> tuple[str, bool]:
+    output: list[str] = []
+    depth = 0
+    quoted = False
+    escaped = False
+    malformed = False
+    for character in value:
+        if escaped:
+            if depth == 0:
+                output.append(character)
+            escaped = False
+            continue
+        if character == "\\":
+            if depth == 0:
+                output.append(character)
+            escaped = True
+            continue
+        if depth:
+            if character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+            continue
+        if character == '"' and not escaped:
+            quoted = not quoted
+            output.append(character)
+        elif character == "(" and not quoted:
+            depth = 1
+            output.append(" ")
+        else:
+            output.append(character)
+    if depth or quoted:
+        malformed = True
+    return "".join(output), malformed
+
+
+def _split_auth_results(value: str) -> tuple[list[str], bool]:
+    segments: list[str] = []
+    start = 0
+    depth = 0
+    quoted = False
+    escaped = False
+    malformed = False
+    for index, character in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if character == "\\":
+            escaped = True
+            continue
+        if depth:
+            if character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+            continue
+        if character == '"':
+            quoted = not quoted
+        elif character == "(" and not quoted:
+            depth = 1
+        elif character == ";" and not quoted:
+            segments.append(value[start:index])
+            start = index + 1
+    if depth or quoted or escaped:
+        malformed = True
+    segments.append(value[start:])
+    return segments, malformed
 
 
 def _parse_auth_results(
@@ -142,47 +232,80 @@ def _parse_auth_results(
     for name, value in fields:
         if name != "authentication-results":
             continue
-        if ";" not in value:
-            records.append(AuthenticationResult(
-                authserv_id=value[:255].strip(),
-                status="untrusted_report",
-                source="Authentication-Results",
-                malformed=True,
-            ))
-            continue
-
-        authserv_id, clauses = value.split(";", 1)
-        authserv_id = authserv_id.strip()[:255]
+        segments, split_malformed = _split_auth_results(value)
+        first_segment = segments.pop(0) if segments else ""
+        authserv_candidate, comment_malformed = _strip_comments(first_segment)
+        authserv_candidate = authserv_candidate.strip()
+        has_separator = len(segments) > 0
+        authserv_valid = (
+            has_separator
+            and not comment_malformed
+            and len(authserv_candidate) <= 255
+            and AUTH_SERV_ID_RE.fullmatch(authserv_candidate) is not None
+        )
+        authserv_id = authserv_candidate.lower() if authserv_valid else ""
         status = _report_status(authserv_id, settings)
-        matches = list(AUTH_METHOD_RE.finditer(clauses))
+        clause_segments = segments if authserv_valid else [first_segment, *segments]
         methods: list[ReportedMethod] = []
-        for index, match in enumerate(matches):
-            end = matches[index + 1].start() if index + 1 < len(matches) else len(clauses)
-            method = match.group(1).lower()
+        malformed_clause = False
+        for segment in clause_segments:
+            clause, clause_comment_malformed = _strip_comments(segment)
+            clause = clause.strip()
+            if not clause:
+                continue
+            if re.fullmatch(r"[0-9]+", clause):
+                continue
+            match = AUTH_METHOD_RE.fullmatch(clause)
+            if not match:
+                malformed_clause = True
+                continue
+            method = match.group(1).lower().split("/", 1)[0]
             reported = match.group(2).lower()
-            result = reported if reported in KNOWN_AUTH_RESULTS else "unknown"
-            clause = clauses[match.end():end].strip(" ;")
+            properties_and_reason = match.group(3)
+            valid_tail = AUTH_CLAUSE_TAIL_RE.fullmatch(properties_and_reason) is not None
+            result = (
+                reported
+                if valid_tail and reported in KNOWN_AUTH_RESULTS
+                else "unknown"
+            )
+            malformed_clause = malformed_clause or not valid_tail
             reason_match = re.search(
-                r"\breason\s*=\s*(?:\"([^\"]*)\"|([^;\s)]+))",
-                clause,
+                r"\breason\s*=\s*(?:\"((?:\\.|[^\"\\])*)\"|([^;\s)]+))",
+                properties_and_reason,
                 re.IGNORECASE,
             )
             reason = None
             if reason_match:
-                reason = (reason_match.group(1) or reason_match.group(2))[:500]
+                reason_value = (
+                    reason_match.group(1)
+                    if reason_match.group(1) is not None
+                    else reason_match.group(2)
+                )
+                reason = re.sub(r"\\(.)", r"\1", reason_value)[:500]
+            malformed_clause = malformed_clause or clause_comment_malformed
             methods.append(ReportedMethod(
                 method=method,
                 result=result,
                 reason=reason,
-                properties=_properties(clause),
-                status=status,
+                properties=_properties(properties_and_reason),
+                status=(
+                    "unknown"
+                    if not authserv_valid or clause_comment_malformed or split_malformed
+                    else status
+                ),
             ))
         records.append(AuthenticationResult(
             authserv_id=authserv_id,
             status=status,
             source="Authentication-Results",
             methods=methods,
-            malformed=not bool(methods),
+            malformed=(
+                not authserv_valid
+                or not methods
+                or split_malformed
+                or comment_malformed
+                or malformed_clause
+            ),
         ))
     return records
 
@@ -282,19 +405,22 @@ def _parse_arc(fields: list[tuple[str, str]]) -> ARCAnalysis:
                 if tags.get(key) is not None
             }
             if kind == "authentication_results":
-                entry[kind]["reported_results"] = [
-                    {
-                        "method": match.group(1).lower(),
-                        "result": (
-                            match.group(2).lower()
-                            if match.group(2).lower() in KNOWN_AUTH_RESULTS
-                            else "unknown"
-                        ),
-                        "status": "untrusted_report",
-                    }
-                    for match in AUTH_METHOD_RE.finditer(value)
-                    if match.group(1).lower() != "i"
-                ]
+                auth_segments, _ = _split_auth_results(value)
+                reported_results = []
+                for segment in auth_segments:
+                    clause, _ = _strip_comments(segment)
+                    match = AUTH_METHOD_RE.fullmatch(clause.strip())
+                    if match:
+                        method = match.group(1).lower().split("/", 1)[0]
+                        reported = match.group(2).lower()
+                        reported_results.append({
+                            "method": method,
+                            "result": (
+                                reported if reported in KNOWN_AUTH_RESULTS else "unknown"
+                            ),
+                            "status": "untrusted_report",
+                        })
+                entry[kind]["reported_results"] = reported_results
     return ARCAnalysis(
         present=True,
         status="unknown",
@@ -379,6 +505,8 @@ def _parse_provider_signals(
 def _check_status(reports: list[dict[str, Any]]) -> str:
     if not reports:
         return "not_available"
+    if all(report["status"] == "unknown" for report in reports):
+        return "unknown"
     if all(report["status"] == "trusted_report" for report in reports):
         return "trusted_report"
     return "untrusted_report"
@@ -407,6 +535,7 @@ def analyze_headers(raw: str, settings: Settings) -> HeaderAnalysis:
                 "result": method.result,
                 "status": method.status,
                 "authserv_id": record.authserv_id,
+                "source": record.source,
                 "properties": method.properties,
                 "reason": method.reason,
             }

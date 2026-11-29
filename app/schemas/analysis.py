@@ -134,7 +134,7 @@ class AttachmentFinding(APIModel):
     extension: str
     size: int
     content_type: str
-    status: Literal["review", "no_obvious_signal"]
+    status: Literal["review", "metadata_only"]
     reasons: list[str] = Field(default_factory=list)
 
 
@@ -150,6 +150,8 @@ class EmailAnalysisResponse(APIModel):
     routing_indicators: list[dict[str, Any]] = Field(default_factory=list)
     attachment_findings: list[AttachmentFinding] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
+    checks_performed: list[str] = Field(default_factory=list)
+    checks_not_performed: list[str] = Field(default_factory=list)
 
 
 class HealthResponse(APIModel):

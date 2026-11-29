@@ -70,6 +70,160 @@ def test_authserv_exact_match_and_empty_trust_list():
     ).spf.status == "untrusted_report"
 
 
+def test_authentication_results_parse_authserv_and_method_clauses_independently():
+    raw = (
+        "Authentication-Results: mx.example (edge; trusted); "
+        'spf=pass reason="policy; accepted" smtp.mailfrom="sender;tag@example.com"; '
+        "dkim=pass header.d=sign.example header.s=selector header.a=rsa-sha256; "
+        r'x-custom=unregistered reason="future \"result\""'
+        "\r\n"
+        "Authentication-Results: mx.example;\r\n"
+        " dmarc=pass header.from=example.com policy.dmarc=none\r\n"
+    )
+    parsed = analyze_headers(
+        raw,
+        settings(
+            trusted_auth_servers=frozenset({"mx.example"}),
+            auth_results_provenance_established=True,
+        ),
+    )
+
+    assert len(parsed.authentication_results) == 2
+    first, second = parsed.authentication_results
+    assert first.authserv_id == "mx.example"
+    assert first.status == "trusted_report"
+    assert [(method.method, method.result) for method in first.methods] == [
+        ("spf", "pass"),
+        ("dkim", "pass"),
+        ("x-custom", "unknown"),
+    ]
+    assert first.methods[0].reason == "policy; accepted"
+    assert first.methods[0].properties == {"smtp.mailfrom": "sender;tag@example.com"}
+    assert first.methods[1].properties == {
+        "header.d": "sign.example",
+        "header.s": "selector",
+        "header.a": "rsa-sha256",
+    }
+    assert first.methods[2].reason == 'future "result"'
+    assert second.authserv_id == "mx.example"
+    assert second.methods[0].method == "dmarc"
+    assert second.methods[0].properties == {
+        "header.from": "example.com",
+        "policy.dmarc": "none",
+    }
+    assert parsed.spf.reported_results[0]["authserv_id"] == "mx.example"
+    assert parsed.dkim.reported_results[0]["authserv_id"] == "mx.example"
+    assert parsed.dmarc.reported_results[0]["authserv_id"] == "mx.example"
+
+
+def test_spf_clause_cannot_become_authserv_id_for_dkim_or_dmarc():
+    parsed = analyze_headers(
+        "Authentication-Results: spf=pass smtp.mailfrom=sender@example.com; "
+        "dkim=pass header.d=example.com; dmarc=pass header.from=example.com",
+        settings(
+            trusted_auth_servers=frozenset({"mx.example"}),
+            auth_results_provenance_established=True,
+        ),
+    )
+
+    report = parsed.authentication_results[0]
+    assert report.authserv_id == ""
+    assert report.status == "unknown"
+    assert report.malformed is True
+    assert [method.method for method in report.methods] == ["spf", "dkim", "dmarc"]
+    assert all(method.status == "unknown" for method in report.methods)
+    assert parsed.spf.reported_results[0]["authserv_id"] == ""
+    assert parsed.dkim.reported_results[0]["authserv_id"] == ""
+    assert parsed.dmarc.reported_results[0]["authserv_id"] == ""
+
+
+@pytest.mark.parametrize("clause", ["spf=pass!", "spf=pass invalid-tail"])
+def test_malformed_authentication_clause_cannot_report_a_pass(clause):
+    parsed = analyze_headers(
+        f"Authentication-Results: mx.example; {clause}",
+        settings(
+            trusted_auth_servers=frozenset({"mx.example"}),
+            auth_results_provenance_established=True,
+        ),
+    )
+
+    assert parsed.spf.result == "unknown"
+    assert parsed.spf.reported_results[0]["result"] == "unknown"
+    assert parsed.authentication_results[0].malformed is True
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Authentication-Results: spf=pass",
+        "Authentication-Results: invalid authserv; spf=pass",
+    ],
+)
+def test_missing_or_malformed_authserv_is_unknown(header):
+    parsed = analyze_headers(
+        header,
+        settings(
+            trusted_auth_servers=frozenset({"mx.example"}),
+            auth_results_provenance_established=True,
+        ),
+    )
+    report = parsed.authentication_results[0]
+    assert report.status == "unknown"
+    assert report.authserv_id == ""
+    assert report.malformed is True
+    assert parsed.spf.status == "unknown"
+    assert parsed.spf.reported_results[0]["status"] == "unknown"
+
+
+def test_untrusted_authentication_pass_does_not_change_risk_assessment():
+    class BenignModel:
+        loaded = True
+
+        def predict(self, subject, body):
+            return "BENIGN", -1.0
+
+    baseline = analyze_email(
+        EmailAnalysisRequest(subject="Notice", body="Text"),
+        BenignModel(),
+        settings(),
+    )
+    with_untrusted_pass = analyze_email(
+        EmailAnalysisRequest(
+            subject="Notice",
+            body="Text",
+            headers="Authentication-Results: forged.example; spf=pass",
+        ),
+        BenignModel(),
+        settings(),
+    )
+
+    assert baseline.risk_level == with_untrusted_pass.risk_level == "LOW"
+    assert baseline.verdict == with_untrusted_pass.verdict == "no_obvious_signals"
+    assert with_untrusted_pass.header_analysis.spf.status == "untrusted_report"
+    assert "not a guarantee of safety" in with_untrusted_pass.summary
+    assert "Message classification" in with_untrusted_pass.checks_performed
+    assert any("not independently verified" in item for item in with_untrusted_pass.checks_not_performed)
+
+
+def test_metadata_only_attachments_are_never_reported_as_scanned():
+    result = analyze_email(
+        EmailAnalysisRequest(
+            subject="Notice",
+            body="No link",
+            attachments=[{"name": "report.pdf", "size": 20, "content_type": "application/pdf"}],
+        ),
+        None,
+        settings(),
+    )
+
+    attachment = result.attachment_findings[0]
+    assert attachment.status == "metadata_only"
+    assert "not scanned" in attachment.reasons[0]
+    assert any("not a content scan" in item for item in result.checks_performed)
+    assert "Attachment contents were not downloaded or scanned." in result.checks_not_performed
+    assert "Attachment contents were not downloaded or scanned." in result.limitations
+
+
 @pytest.mark.parametrize(
     "spf_result",
     ["pass", "fail", "softfail", "neutral", "none", "temperror", "permerror"],
