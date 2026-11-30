@@ -119,15 +119,49 @@ def analyze_email(
             "Review URL and attachment metadata separately; attachment contents were not scanned."
         )
     elif verdict == "no_obvious_signals":
+        assessment_basis = (
+            "The assessment uses the completed model classification, URL heuristic checks, "
+            "and available attachment metadata."
+            if attachments
+            else "The assessment uses the completed model classification and URL heuristic checks; "
+            "attachment metadata was not available."
+        )
         summary = (
-            f"Model classification: {prediction}. Overall assessment: LOW based on available checks; "
-            "no major indicators were found. "
-            "This is not a guarantee of safety, and attachment contents were not scanned."
+            f"Model classification: {prediction}. Overall assessment: LOW. {assessment_basis} "
+            "No strong threat indicators were found among the checks completed. "
+            "This LOW assessment reflects available evidence; it is not a guarantee of safety "
+            "and does not guarantee that the email is safe. "
+            "Attachment contents were not scanned."
         )
     else:
         summary = (
             "Overall assessment is unavailable or incomplete. Review the available model "
             "classification separately and consider the limitations below."
+        )
+    if headers.analysis_quality:
+        quality_codes = {warning.code for warning in headers.analysis_quality}
+        if "NO_PARSEABLE_HEADERS" in quality_codes:
+            quality_summary = (
+                " Header-based checks were unavailable; review the analysis quality warnings below."
+            )
+        elif any(
+            code.startswith("MALFORMED_") or code == "PARSER_LIMIT_REACHED"
+            for code in quality_codes
+        ):
+            quality_summary = (
+                " Some header fields could not be interpreted; review the parsing warnings below."
+            )
+        elif "MISSING_FROM" in quality_codes:
+            quality_summary = (
+                " Some identity fields were missing; review the analysis quality warnings below."
+            )
+        else:
+            quality_summary = (
+                " Some header fields were duplicated or inconsistent; "
+                "review the analysis quality warnings below."
+            )
+        summary += quality_summary + (
+            " Parsing warnings describe analysis quality and are not, by themselves, threat evidence."
         )
 
     checks_performed = ["URL extraction and heuristic inspection"]
@@ -168,9 +202,10 @@ def analyze_email(
         url_analysis=urls,
         header_analysis=headers,
         sender_identity={
-            "office_sender": request.sender,
             **headers.normalized_identity.get("addresses", {}),
         },
+        identity_comparisons=headers.identity_comparisons,
+        analysis_quality=headers.analysis_quality,
         routing_indicators=headers.received_hops,
         attachment_findings=attachments,
         limitations=list(dict.fromkeys(limitations + checks_not_performed)),

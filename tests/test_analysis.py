@@ -315,7 +315,7 @@ def test_received_spf_duplicate_fields_identity_and_privacy():
     assert "smtp.rcptto" not in str(parsed.model_dump())
     assert parsed.received_hops[0]["trust"] == "trusted_report"
     assert "private-recipient" not in str(parsed.model_dump())
-    assert any(item.code == "DUPLICATE_SINGLETON_HEADERS" for item in parsed.indicators)
+    assert any(item.code == "DUPLICATE_SINGLETON_HEADERS" for item in parsed.analysis_quality)
     assert any(item.code == "SENDER_FROM_DOMAIN_MISMATCH" for item in parsed.indicators)
     assert any(item.code == "REPLY_TO_FROM_DOMAIN_MISMATCH" for item in parsed.indicators)
     assert any(item.code == "RETURN_PATH_FROM_DOMAIN_MISMATCH" for item in parsed.indicators)
@@ -370,7 +370,8 @@ def test_identity_recipient_counts_metadata_and_received_ip_classification():
     assert parsed.message_metadata["content_transfer_encoding"] == "quoted-printable"
     assert parsed.message_metadata["user_agent"] == "Example Mailer"
     assert parsed.normalized_identity["addresses"]["reply_to"]["domain"] == "elsewhere.example"
-    assert parsed.normalized_identity["resent_from"][0]["address"] == "relay@example.org"
+    assert parsed.normalized_identity["resent_from"][0]["domain"] == "example.org"
+    assert "relay@" not in str(parsed.normalized_identity)
     assert parsed.addressing["recipient_fields"]["to"]["mailbox_count"] == 1
     assert parsed.addressing["recipient_fields"]["bcc"]["field_count"] == 1
     assert parsed.received_hops[0]["recipient_routing_present"] is True
@@ -431,11 +432,9 @@ def test_malformed_and_oversized_headers_are_partial():
         "From: invalid\r\nDate: not-a-date\r\nMessage-ID: broken\r\n" + ("Z" * 270_000),
         settings(),
     )
-    codes = {indicator.code for indicator in result.indicators}
+    quality_codes = {warning.code for warning in result.analysis_quality}
     assert result.status == "partial"
-    assert "MALFORMED_FROM" in codes
-    assert "MALFORMED_DATE" in codes
-    assert "MALFORMED_MESSAGE_ID" in codes
+    assert {"MALFORMED_FROM", "MALFORMED_DATE", "MALFORMED_MESSAGE_ID"} <= quality_codes
     assert any("size or field limit" in limitation for limitation in result.limitations)
 
 
@@ -508,9 +507,12 @@ def test_versioned_headers_health_and_compatibility_contracts(client):
     )
     assert headers.status_code == 200
     assert headers.json()["spf"]["status"] == "untrusted_report"
-    assert headers.json()["summary"] == (
+    assert headers.json()["summary"].startswith(
         "Available internet headers were parsed. "
         "SPF/DKIM/DMARC/ARC were not independently verified unless explicitly marked as verified."
+    )
+    assert "Some identity fields were missing; review the analysis quality warnings." in (
+        headers.json()["summary"]
     )
     oversized = client.post(
         "/api/v1/analyze/headers",
@@ -551,3 +553,265 @@ def test_review_summary_does_not_invent_url_or_attachment_signals():
     )
     assert result.risk_level == "MEDIUM"
     assert "URL or attachment indicators" not in result.summary
+
+
+def test_received_id_is_kept_separate_from_ip_addresses():
+    parsed = analyze_headers(
+        "Received: from sender.example by mx.example with ESMTP "
+        "id 15.21.451.5; Tue, 1 Jan 2024 10:00:00 +0000",
+        settings(),
+    )
+
+    hop = parsed.received_hops[0]
+    assert hop["id"] == "15.21.451.5"
+    assert hop["ip_addresses"] == []
+    assert not any(item.code == "MALFORMED_RECEIVED_IP" for item in parsed.indicators)
+    assert not any(item.code == "MALFORMED_RECEIVED_IP" for item in parsed.analysis_quality)
+
+
+@pytest.mark.parametrize(
+    ("route", "expected_ip"),
+    [
+        ("from 203.0.113.8 by mx.example", "203.0.113.8"),
+        ("from relay.example (IPv6:2001:db8::8) by mx.example", "2001:db8::8"),
+        ("from relay.example by [IPv6:2001:db8::2]", "2001:db8::2"),
+    ],
+)
+def test_received_address_positions_parse_ipv4_and_ipv6(route, expected_ip):
+    parsed = analyze_headers(
+        f"Received: {route} with ESMTP id trace-1; "
+        "Tue, 1 Jan 2024 10:00:00 +0000",
+        settings(),
+    )
+
+    assert [item["address"] for item in parsed.received_hops[0]["ip_addresses"]] == [
+        expected_ip
+    ]
+    assert parsed.received_hops[0]["ip_addresses"][0]["status"] == "reserved"
+
+
+def test_invalid_received_address_is_a_quality_warning_not_a_threat_indicator():
+    parsed = analyze_headers(
+        "Received: from 999.1.2.3 by mx.example with ESMTP id trace-1; "
+        "Tue, 1 Jan 2024 10:00:00 +0000",
+        settings(),
+    )
+
+    assert parsed.received_hops[0]["ip_addresses"] == [
+        {"address": "999.1.2.3", "status": "malformed"}
+    ]
+    assert any(item.code == "MALFORMED_RECEIVED_IP" for item in parsed.analysis_quality)
+    assert not any(item.code == "MALFORMED_RECEIVED_IP" for item in parsed.indicators)
+
+
+def test_received_identifiers_versions_and_recipient_values_are_not_ip_candidates():
+    parsed = analyze_headers(
+        "Received: from relay-v1.2.3.4.example by mx.example "
+        "with ESMTP/1.2.3.4 id mail-v1.2.3.4 for <private@example.com>; "
+        "Tue, 1 Jan 2024 10:00:00 +0000",
+        settings(),
+    )
+
+    hop = parsed.received_hops[0]
+    assert hop["from"] == "relay-v1.2.3.4.example"
+    assert hop["by"] == "mx.example"
+    assert hop["with"] == "ESMTP/1.2.3.4"
+    assert hop["id"] == "mail-v1.2.3.4"
+    assert hop["for"] == {"present": True, "recipient_values_omitted": True}
+    assert hop["for_present"] is True
+    assert hop["date"] == "Tue, 1 Jan 2024 10:00:00 +0000"
+    assert hop["ip_addresses"] == []
+    assert "private@example.com" not in str(parsed.model_dump())
+    assert not any(item.code == "MALFORMED_RECEIVED_IP" for item in parsed.analysis_quality)
+
+
+def test_sender_identity_comparisons_match_normalized_mailboxes():
+    parsed = analyze_headers(
+        "From: Person@EXAMPLE.com\r\n"
+        "Sender: Person@example.com\r\n"
+        "Reply-To: Person@example.com\r\n"
+        "Return-Path: <Person@example.com>\r\n",
+        settings(),
+    )
+
+    comparisons = {item.name: item for item in parsed.identity_comparisons}
+    assert comparisons["From vs Sender"].state == "Match"
+    assert comparisons["From vs Reply-To"].state == "Match"
+    assert comparisons["From vs Return-Path"].state == "Match"
+    assert comparisons["From vs Sender"].from_domain == "example.com"
+    assert "Person@" not in str(comparisons)
+
+
+def test_sender_identity_mismatch_is_a_review_indicator_not_proof():
+    parsed = analyze_headers(
+        "From: Person@example.com\r\n"
+        "Sender: Assistant@example.com\r\n"
+        "Reply-To: help@other.example\r\n"
+        "Return-Path: <bounce@third.example>\r\n",
+        settings(),
+    )
+
+    comparisons = {item.name: item for item in parsed.identity_comparisons}
+    assert all(comparison.state == "Mismatch" for comparison in comparisons.values())
+    assert all("not proof of phishing" in comparison.explanation.lower() for comparison in comparisons.values())
+
+    exact_domain = analyze_headers(
+        "From: Person@mail.example.com\r\n"
+        "Sender: Person@other.example.com\r\n",
+        settings(),
+    )
+    assert exact_domain.identity_comparisons[0].state == "Mismatch"
+
+
+def test_sender_identity_comparisons_report_missing_fields():
+    parsed = analyze_headers("From: Person@example.com\r\n", settings())
+
+    comparisons = {item.name: item for item in parsed.identity_comparisons}
+    assert comparisons["From vs Sender"].state == "Not present"
+    assert comparisons["From vs Reply-To"].state == "Not present"
+    assert comparisons["From vs Return-Path"].state == "Not present"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        "From: malformed\r\nSender: person@example.com\r\n",
+        "From: First <first@example.com>, Second <second@example.com>\r\n"
+        "Sender: First <first@example.com>\r\n",
+        "From: person@example.com\r\nReply-To: malformed\r\n",
+    ],
+)
+def test_malformed_or_ambiguous_identity_comparisons_are_not_comparable(headers):
+    parsed = analyze_headers(headers, settings())
+    comparisons = {item.name: item for item in parsed.identity_comparisons}
+
+    relevant = [
+        comparison
+        for comparison in comparisons.values()
+        if comparison.name in {"From vs Sender", "From vs Reply-To"}
+    ]
+    assert any(comparison.state == "Not comparable" for comparison in relevant)
+
+
+def test_parser_quality_warnings_do_not_raise_risk_and_are_explained():
+    class BenignModel:
+        loaded = True
+
+        def predict(self, subject, body):
+            return "BENIGN", -1.0
+
+    baseline = analyze_email(
+        EmailAnalysisRequest(subject="Notice", body="Text"),
+        BenignModel(),
+        settings(),
+    )
+    malformed = analyze_email(
+        EmailAnalysisRequest(
+            subject="Notice",
+            body="Text",
+            headers="From: malformed\r\ninvalid header line\r\n",
+        ),
+        BenignModel(),
+        settings(),
+    )
+
+    quality_codes = {item.code for item in malformed.analysis_quality}
+    threat_codes = {item.code for item in malformed.header_analysis.indicators}
+    assert malformed.risk_level == baseline.risk_level == "LOW"
+    assert "MALFORMED_FROM" in quality_codes
+    assert "MALFORMED_HEADER_LINES" in quality_codes
+    assert "MALFORMED_FROM" not in threat_codes
+    assert "MALFORMED_HEADER_LINES" not in threat_codes
+    assert "No strong threat indicators were found among the checks completed." in malformed.summary
+    assert "Some header fields could not be interpreted; review the parsing warnings below." in malformed.summary
+    assert "does not guarantee that the email is safe" in malformed.summary.lower()
+
+
+def test_identity_comparisons_are_exposed_in_combined_api_response(client):
+    response = client.post(
+        "/api/v1/analyze/email",
+        json={
+            "subject": "Notice",
+            "body": "Text",
+            "headers": "From: person@example.com\r\nReply-To: help@other.example\r\n",
+        },
+    )
+
+    assert response.status_code == 200
+    comparisons = response.json()["identity_comparisons"]
+    states = {item["name"]: item["state"] for item in comparisons}
+    assert states["From vs Sender"] == "Not present"
+    assert states["From vs Reply-To"] == "Mismatch"
+    assert states["From vs Return-Path"] == "Not present"
+    assert "person@" not in response.text
+
+
+def test_combined_api_separates_parser_warnings_from_threat_indicators(client):
+    response = client.post(
+        "/api/v1/analyze/email",
+        json={
+            "subject": "Notice",
+            "body": "Text",
+            "headers": "From: malformed\r\n",
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    quality_codes = {warning["code"] for warning in data["analysis_quality"]}
+    indicator_codes = {
+        indicator["code"] for indicator in data["header_analysis"]["indicators"]
+    }
+    assert "MALFORMED_FROM" in quality_codes
+    assert "MALFORMED_FROM" not in indicator_codes
+    assert "Some header fields could not be interpreted; review the parsing warnings below." in data["summary"]
+
+
+def test_untrusted_and_unknown_authentication_reports_never_verify_or_reduce_risk():
+    class BenignModel:
+        loaded = True
+
+        def predict(self, subject, body):
+            return "BENIGN", -1.0
+
+    baseline = analyze_email(
+        EmailAnalysisRequest(subject="Notice", body="Text"),
+        BenignModel(),
+        settings(),
+    )
+    reported = analyze_email(
+        EmailAnalysisRequest(
+            subject="Notice",
+            body="Text",
+            headers=(
+                "Authentication-Results: spf=pass\r\n"
+                "Authentication-Results: unauthenticated.example; spf=pass\r\n"
+                "Received-SPF: pass receiver=unknown.example\r\n"
+                "ARC-Authentication-Results: i=1; unauthenticated.example; dkim=pass\r\n"
+            ),
+        ),
+        BenignModel(),
+        settings(),
+    )
+
+    assert reported.risk_level == baseline.risk_level == "LOW"
+    assert reported.header_analysis.spf.result == "pass"
+    assert reported.header_analysis.spf.status == "untrusted_report"
+    assert reported.header_analysis.spf.independently_verified is False
+    assert all(
+        result["independently_verified"] is False
+        for result in reported.header_analysis.spf.reported_results
+    )
+    assert all(
+        result["status"] in {"unknown", "untrusted_report"}
+        for result in reported.header_analysis.spf.reported_results
+    )
+    assert all(
+        method.independently_verified is False
+        and method.status in {"unknown", "untrusted_report"}
+        for record in reported.header_analysis.authentication_results
+        for method in record.methods
+    )
+    arc_report = reported.header_analysis.arc.chain[0]["authentication_results"]
+    assert arc_report["reported_results"][0]["status"] == "untrusted_report"
+    assert arc_report["reported_results"][0]["independently_verified"] is False

@@ -33,12 +33,14 @@ returning artifact paths or model implementation details.
 
 The response contains `status`, `verdict`, `risk_level`, `summary`,
 `ml_classification`, `url_analysis`, `header_analysis`, sender/routing
-indicators, attachment metadata findings, `checks_performed`,
-`checks_not_performed`, and limitations. The model classification is separate
-from the overall assessment; raw model scores are never included in public
-responses. A LOW assessment describes only the checks listed in the response
-and is not a guarantee of safety. The service does not log message bodies or
-full headers.
+indicators, `identity_comparisons`, `analysis_quality`, attachment metadata
+findings, `checks_performed`, `checks_not_performed`, and limitations. The
+model classification is separate from the overall assessment; raw model scores
+are never included in public responses. A LOW assessment describes only the
+checks listed in the response and is not a guarantee of safety. Overall risk
+uses the model assessment, URL heuristics, and available attachment metadata;
+parser-quality warnings are reported separately and do not independently
+increase threat risk. The service does not log message bodies or full headers.
 
 Example response:
 
@@ -62,13 +64,49 @@ Example response:
     "dmarc": {"status": "not_available", "result": "missing", "independently_verified": false},
     "arc": {"present": false, "status": "not_available"},
     "normalized_identity": {},
+    "identity_comparisons": [
+      {
+        "name": "From vs Sender",
+        "state": "Not present",
+        "explanation": "Sender was not present in the supplied headers."
+      },
+      {
+        "name": "From vs Reply-To",
+        "state": "Not present",
+        "explanation": "Reply-To was not present in the supplied headers."
+      },
+      {
+        "name": "From vs Return-Path",
+        "state": "Not present",
+        "explanation": "Return-Path was not present in the supplied headers."
+      }
+    ],
     "received_hops": [],
     "provider_signals": {},
     "indicators": [],
+    "analysis_quality": [],
     "summary": "Available internet headers were parsed. SPF/DKIM/DMARC/ARC were not independently verified unless explicitly marked as verified.",
     "limitations": []
   },
   "sender_identity": {},
+  "identity_comparisons": [
+    {
+      "name": "From vs Sender",
+      "state": "Not present",
+      "explanation": "Sender was not present in the supplied headers."
+    },
+    {
+      "name": "From vs Reply-To",
+      "state": "Not present",
+      "explanation": "Reply-To was not present in the supplied headers."
+    },
+    {
+      "name": "From vs Return-Path",
+      "state": "Not present",
+      "explanation": "Return-Path was not present in the supplied headers."
+    }
+  ],
+  "analysis_quality": [],
   "routing_indicators": [],
   "attachment_findings": [],
   "checks_performed": ["Message classification", "URL extraction and heuristic inspection"],
@@ -92,6 +130,16 @@ unknown; a valid but unconfigured service is an untrusted report. Trusted
 receiver reports still are not independent protocol verification. Attachment
 findings describe metadata only and never mean that an attachment was clean or
 scanned. No-links-found results do not assess attachments or overall safety.
+
+The `identity_comparisons` section compares From with Sender, Reply-To, and
+Return-Path and reports Match, Mismatch, Not present, or Not comparable. It uses
+exact normalized mailbox values (case-sensitive local part and
+case-insensitive IDNA-normalized domain), not organizational-domain inference.
+A mismatch is a review indicator, not proof of phishing. Recipient addresses
+are omitted from responses and are not displayed in the taskpane. Parser and
+coverage warnings are returned in `analysis_quality`, separate from
+threat-related header indicators. When those warnings limit interpretation, the
+overall summary qualifies the assessment and points readers to the warnings.
 
 No real captured message headers or `.eml` fixtures were present when this
 configuration was reviewed. The `mx.example` values in examples are
@@ -146,8 +194,13 @@ body text separately; it does not supply the exact complete signed MIME bytes
 needed for DKIM/ARC cryptographic validation. The service parses and reports
 header claims. SPF, DKIM, DMARC, and ARC are not independently verified by this
 implementation; each response gives the specific missing inputs. Received
-fields are untrusted routing claims, not proof of sender identity. Recipient
-header values and raw Received lines are omitted from API responses.
+fields are parsed into separate from, by, with, id, for-presence, and date
+components. Candidate IP addresses are taken only from from/by address
+positions or explicit address literals and validated with Python's standard
+IP parser; values in the Received id component are identifiers, never IP
+candidates. Received fields remain untrusted routing claims, not proof of
+sender identity. Recipient header values and raw Received lines are omitted
+from API responses.
 
 Set `CORS_ORIGINS` to a comma-separated list of exact HTTPS taskpane origins.
 The default allows only localhost development origins; production must

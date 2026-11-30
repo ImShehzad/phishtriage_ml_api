@@ -42,6 +42,25 @@ class Indicator(APIModel):
     evidence: dict[str, Any] = Field(default_factory=dict)
 
 
+class AnalysisQualityWarning(APIModel):
+    code: str
+    explanation: str
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class IdentityComparison(APIModel):
+    name: Literal[
+        "From vs Sender",
+        "From vs Reply-To",
+        "From vs Return-Path",
+    ]
+    state: Literal["Match", "Mismatch", "Not present", "Not comparable"]
+    explanation: str
+    from_domain: Optional[str] = None
+    other_domain: Optional[str] = None
+    comparison_basis: str = "Exact normalized mailbox; local-part case-sensitive, domain case-insensitive."
+
+
 class ReportedMethod(APIModel):
     method: str
     method_version: Optional[str] = None
@@ -117,11 +136,13 @@ class HeaderAnalysis(APIModel):
     dmarc: DMARCAnalysis
     arc: ARCAnalysis
     normalized_identity: dict[str, Any] = Field(default_factory=dict)
+    identity_comparisons: list[IdentityComparison] = Field(default_factory=list)
     addressing: dict[str, Any] = Field(default_factory=dict)
     message_metadata: dict[str, Any] = Field(default_factory=dict)
     received_hops: list[dict[str, Any]] = Field(default_factory=list)
     provider_signals: dict[str, Any] = Field(default_factory=dict)
     indicators: list[Indicator] = Field(default_factory=list)
+    analysis_quality: list[AnalysisQualityWarning] = Field(default_factory=list)
     summary: str
     limitations: list[str] = Field(default_factory=list)
 
@@ -162,6 +183,8 @@ class EmailAnalysisResponse(APIModel):
     url_analysis: URLAnalysis
     header_analysis: HeaderAnalysis
     sender_identity: dict[str, Any] = Field(default_factory=dict)
+    identity_comparisons: list[IdentityComparison] = Field(default_factory=list)
+    analysis_quality: list[AnalysisQualityWarning] = Field(default_factory=list)
     routing_indicators: list[dict[str, Any]] = Field(default_factory=list)
     attachment_findings: list[AttachmentFinding] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)

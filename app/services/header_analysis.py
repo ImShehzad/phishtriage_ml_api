@@ -10,11 +10,13 @@ from typing import Any
 from app.core.config import Settings
 from app.schemas.analysis import (
     ARCAnalysis,
+    AnalysisQualityWarning,
     AuthenticationResult,
     DKIMAnalysis,
     DKIMSignature,
     DMARCAnalysis,
     HeaderAnalysis,
+    IdentityComparison,
     Indicator,
     ReportedMethod,
     SPFAnalysis,
@@ -50,12 +52,12 @@ AUTH_SERV_VALUE_RE = re.compile(
     r"|\[(?:IPv6:)?[0-9A-Fa-f:.]+\])(?:\s+(?P<version>[0-9]+))?$",
     re.IGNORECASE,
 )
-RECEIVED_IP_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9.])|"
-    r"\[(?:IPv6:)?[0-9A-Fa-f:]{2,45}\]|"
-    r"(?<![A-Za-z0-9])IPv6:[0-9A-Fa-f:]{2,45}(?![A-Za-z0-9])",
+RECEIVED_COMPONENT_RE = re.compile(
+    r"(?<!\S)(from|by|with|id|for)\s+",
     re.IGNORECASE,
 )
+RECEIVED_IPV4_SHAPE_RE = re.compile(r"\d+(?:\.\d+){3}")
+RECEIVED_IPV6_SHAPE_RE = re.compile(r"IPv6:[0-9A-Fa-f:.]+", re.IGNORECASE)
 SINGLETON_HEADERS = {
     "from", "sender", "reply-to", "return-path", "date", "message-id",
     "mime-version", "content-type", "content-transfer-encoding",
@@ -181,6 +183,130 @@ def _parse_address_values(values: list[str]) -> tuple[list[dict[str, Any]], int]
     if values and not parsed and malformed_count == 0:
         malformed_count = len(values)
     return parsed, malformed_count
+
+
+def _append_quality_warning(
+    warnings: list[AnalysisQualityWarning],
+    code: str,
+    explanation: str,
+    evidence: dict[str, Any] | None = None,
+) -> None:
+    warnings.append(AnalysisQualityWarning(
+        code=code,
+        explanation=explanation,
+        evidence=evidence or {},
+    ))
+
+
+def _normalized_comparison_mailbox(address: dict[str, Any]) -> str | None:
+    mailbox = address.get("address", "")
+    if not isinstance(mailbox, str) or address.get("malformed"):
+        return None
+    local, separator, domain = mailbox.rpartition("@")
+    if not separator or not local or not domain or any(
+        character in local + domain for character in "\r\n\t "
+    ):
+        return None
+    if domain.startswith(".") or domain.endswith(".."):
+        return None
+    if domain.endswith("."):
+        domain = domain[:-1]
+    try:
+        normalized_domain = domain.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    labels = normalized_domain.split(".")
+    if not normalized_domain or any(
+        not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+        for label in labels
+    ):
+        return None
+    return f"{local}@{normalized_domain}"
+
+
+def _public_identity_address(address: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in address.items()
+        if key not in {"address", "display_name", "values"}
+    }
+
+
+def _identity_comparisons(
+    parsed_by_header: dict[str, list[dict[str, Any]]],
+    summaries: dict[str, dict[str, Any]],
+) -> list[IdentityComparison]:
+    comparisons: list[IdentityComparison] = []
+    for header_name, label in (
+        ("sender", "Sender"),
+        ("reply-to", "Reply-To"),
+        ("return-path", "Return-Path"),
+    ):
+        from_summary = summaries["from"]
+        other_summary = summaries[header_name]
+        from_addresses = parsed_by_header.get("from", [])
+        other_addresses = parsed_by_header.get(header_name, [])
+        from_domain = from_addresses[0].get("domain") if len(from_addresses) == 1 else None
+        other_domain = other_addresses[0].get("domain") if len(other_addresses) == 1 else None
+        if not from_summary["field_count"] or not other_summary["field_count"]:
+            state = "Not present"
+            missing_fields = []
+            if not from_summary["field_count"]:
+                missing_fields.append("From")
+            if not other_summary["field_count"]:
+                missing_fields.append(label)
+            missing_subject = " and ".join(missing_fields)
+            missing_verb = "was" if len(missing_fields) == 1 else "were"
+            explanation = (
+                f"{missing_subject} {missing_verb} not present in the supplied headers."
+            )
+        elif from_summary["malformed_count"] or other_summary["malformed_count"]:
+            state = "Not comparable"
+            explanation = (
+                "From or " + label + " could not be parsed reliably; the fields cannot be compared."
+            )
+        else:
+            normalized_from = {
+                _normalized_comparison_mailbox(item)
+                for item in from_addresses
+            }
+            normalized_other = {
+                _normalized_comparison_mailbox(item)
+                for item in other_addresses
+            }
+            if (
+                len(normalized_from) != 1
+                or len(normalized_other) != 1
+                or None in normalized_from
+                or None in normalized_other
+            ):
+                state = "Not comparable"
+                explanation = (
+                    "One or both fields contain multiple or invalid mailbox identities; "
+                    "the comparison is not conclusive."
+                )
+            elif normalized_from == normalized_other:
+                state = "Match"
+                explanation = "The exact normalized mailbox values match."
+            else:
+                state = "Mismatch"
+                domain_note = (
+                    " The normalized domains match."
+                    if from_domain and from_domain == other_domain
+                    else " The normalized domains differ."
+                )
+                explanation = (
+                    "The normalized mailbox values differ; review this as an indicator, "
+                    "not proof of phishing." + domain_note
+                )
+        comparisons.append(IdentityComparison(
+            name=f"From vs {label}",
+            state=state,
+            explanation=explanation,
+            from_domain=from_domain,
+            other_domain=other_domain,
+        ))
+    return comparisons
 
 
 def _report_status(authserv_id: str, settings: Settings) -> str:
@@ -539,6 +665,115 @@ def _ip_status(value: str) -> dict[str, str]:
     return {"address": str(address), "status": status}
 
 
+def _mask_received_comments_and_quotes(value: str) -> str:
+    output = list(value)
+    comment_depth = 0
+    quoted = False
+    escaped = False
+    for index, character in enumerate(value):
+        if escaped:
+            if comment_depth or quoted:
+                output[index] = " "
+            escaped = False
+            continue
+        if character == "\\":
+            if comment_depth or quoted:
+                output[index] = " "
+            escaped = True
+            continue
+        if comment_depth:
+            output[index] = " "
+            if character == "(":
+                comment_depth += 1
+            elif character == ")":
+                comment_depth -= 1
+            continue
+        if quoted:
+            output[index] = " "
+            if character == '"':
+                quoted = False
+            continue
+        if character == "(":
+            output[index] = " "
+            comment_depth = 1
+        elif character == '"':
+            output[index] = " "
+            quoted = True
+    return "".join(output)
+
+
+def _received_components(value: str) -> tuple[dict[str, str], str | None]:
+    syntax = _mask_received_comments_and_quotes(value)
+    date_separator = syntax.find(";")
+    route = value[:date_separator] if date_separator >= 0 else value
+    date = value[date_separator + 1:].strip() if date_separator >= 0 else None
+    route_syntax = syntax[:date_separator] if date_separator >= 0 else syntax
+    matches = list(RECEIVED_COMPONENT_RE.finditer(route_syntax))
+    components: dict[str, str] = {}
+    for index, match in enumerate(matches):
+        key = match.group(1).lower()
+        if key in components:
+            continue
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(route)
+        components[key] = route[match.end():end].strip()
+    return components, date
+
+
+def _received_host(value: str | None) -> str | None:
+    if not value:
+        return None
+    clean_value, _ = _strip_comments(value)
+    tokens = clean_value.split()
+    return tokens[0] if tokens else None
+
+
+def _received_ip_candidates(component: str | None) -> list[dict[str, str]]:
+    if not component:
+        return []
+    candidates: list[str] = []
+    host = _received_host(component)
+    if host:
+        host_value = host.strip("[]")
+        if (
+            RECEIVED_IPV4_SHAPE_RE.fullmatch(host_value)
+            or RECEIVED_IPV6_SHAPE_RE.fullmatch(host_value)
+            or host_value.lower().startswith("ipv6:")
+            or host_value.count(":") >= 2
+        ):
+            candidates.append(host_value)
+
+    for match in re.finditer(r"\[([^\[\]\s]+)\]", component):
+        literal = match.group(1)
+        if ":" in literal or RECEIVED_IPV4_SHAPE_RE.fullmatch(literal):
+            candidates.append(literal)
+
+    for match in re.finditer(r"\(([^()]*)\)", component):
+        comment_value = match.group(1).strip()
+        if (
+            RECEIVED_IPV4_SHAPE_RE.fullmatch(comment_value)
+            or RECEIVED_IPV6_SHAPE_RE.fullmatch(comment_value)
+            or comment_value.lower().startswith("ipv6:")
+        ):
+            candidates.append(comment_value)
+        elif comment_value.count(":") >= 2:
+            try:
+                ipaddress.ip_address(comment_value)
+            except ValueError:
+                continue
+            candidates.append(comment_value)
+
+    parsed: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for candidate in candidates:
+        normalized = re.sub(r"^IPv6:", "", candidate, flags=re.IGNORECASE)
+        info = _ip_status(normalized)
+        key = (info["address"].lower(), info["status"])
+        if key not in seen:
+            seen.add(key)
+            parsed.append(info)
+    return parsed
+
+
 def _parse_received(
     fields: list[tuple[str, str]],
     settings: Settings,
@@ -547,26 +782,30 @@ def _parse_received(
     for name, value in fields:
         if name != "received":
             continue
-        clean_value, _ = _strip_comments(value)
-        from_match = re.search(r"\bfrom\s+([^\s(;]+)", clean_value, re.IGNORECASE)
-        by_match = re.search(r"\bby\s+([^\s(;]+)", clean_value, re.IGNORECASE)
-        with_match = re.search(r"\bwith\s+([^\s;]+)", clean_value, re.IGNORECASE)
-        id_match = re.search(r"\bid\s+([^\s;]+)", clean_value, re.IGNORECASE)
-        date_match = re.search(r";\s*(.*?)\s*$", value)
-        ip_info = []
-        seen_ips = set()
-        for candidate in RECEIVED_IP_RE.findall(value):
-            normalized_candidate = re.sub(r"^\[?(?:IPv6:)?", "", candidate, flags=re.IGNORECASE)
-            normalized_candidate = normalized_candidate.rstrip("]")
-            info = _ip_status(normalized_candidate)
-            if normalized_candidate not in seen_ips:
-                seen_ips.add(normalized_candidate)
+        components, date_value = _received_components(value)
+        from_value = components.get("from")
+        by_value = components.get("by")
+        with_value = components.get("with")
+        id_value = components.get("id")
+        from_host = _received_host(from_value)
+        by_host = _received_host(by_value)
+        clean_id, _ = _strip_comments(id_value or "")
+        identifier_tokens = clean_id.split()
+        identifier = identifier_tokens[0] if identifier_tokens else None
+        ip_info: list[dict[str, str]] = []
+        seen_ips: set[tuple[str, str]] = set()
+        for info in (
+            _received_ip_candidates(from_value) + _received_ip_candidates(by_value)
+        ):
+            key = (info["address"].lower(), info["status"])
+            if key not in seen_ips:
+                seen_ips.add(key)
                 ip_info.append(info)
         timestamp = None
         timestamp_status = "missing"
-        if date_match:
+        if date_value:
             try:
-                parsed_date = parsedate_to_datetime(date_match.group(1))
+                parsed_date = parsedate_to_datetime(date_value)
                 if parsed_date is not None:
                     timestamp = parsed_date.isoformat()
                     timestamp_status = "parsed"
@@ -574,24 +813,30 @@ def _parse_received(
                     timestamp_status = "malformed"
             except (TypeError, ValueError, OverflowError):
                 timestamp_status = "malformed"
-        by_host = normalize_domain(by_match.group(1)) if by_match else ""
+        normalized_by_host = normalize_domain(by_host) if by_host else ""
+        for_present = "for" in components
         hops.append({
-            "from": from_match.group(1) if from_match else None,
-            "by": by_match.group(1) if by_match else None,
-            "with": with_match.group(1) if with_match else None,
-            "id": id_match.group(1) if id_match else None,
+            "from": from_host,
+            "by": by_host,
+            "with": with_value.split()[0] if with_value and with_value.split() else None,
+            "id": identifier,
+            "for": (
+                {"present": True, "recipient_values_omitted": True}
+                if for_present
+                else None
+            ),
+            "for_present": for_present,
+            "date": date_value[:500] if date_value else None,
             "timestamp": timestamp,
             "timestamp_status": timestamp_status,
             "ip_addresses": ip_info,
-            "recipient_routing_present": bool(
-                re.search(r"\bfor\s+<[^>]+>", clean_value, re.IGNORECASE)
-            ),
-            "malformed": not bool(by_match and (from_match or with_match)),
+            "recipient_routing_present": for_present,
+            "malformed": not bool(by_host and (from_host or with_value)),
             "trust": (
                 "trusted_report"
                 if (
                     settings.received_hops_provenance_established
-                    and by_host in settings.trusted_receiving_hops
+                    and normalized_by_host in settings.trusted_receiving_hops
                 )
                 else "untrusted_report"
             ),
@@ -655,7 +900,8 @@ def _addressing_details(
     fields: list[tuple[str, str]],
     field_counts: Counter[str],
     indicators: list[Indicator],
-) -> tuple[dict[str, Any], dict[str, Any]]:
+    quality_warnings: list[AnalysisQualityWarning],
+) -> tuple[dict[str, Any], dict[str, Any], list[IdentityComparison]]:
     address_headers = {
         "from": "from",
         "sender": "sender",
@@ -675,42 +921,44 @@ def _addressing_details(
             "field_count": len(values),
             "address_count": len(parsed),
             "malformed_count": malformed_count,
-            "values_omitted": False,
+            "values_omitted": True,
         }
         if not values:
             continue
         if output_name in {"from", "sender", "reply_to", "return_path"}:
             if parsed:
                 addresses[output_name] = {
-                    **parsed[0],
-                    "values": parsed,
+                    **_public_identity_address(parsed[0]),
+                    "values": [_public_identity_address(item) for item in parsed],
                     "conflicting": len({
                     item["address"].lower() for item in parsed
                     }) > 1,
                 }
         else:
-            summaries[header_name]["normalized_values"] = parsed
+            summaries[header_name]["normalized_values"] = [
+                _public_identity_address(item) for item in parsed
+            ]
         if malformed_count:
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code=f"MALFORMED_{header_name.upper().replace('-', '_')}",
-                severity="medium",
                 explanation=f"One or more {header_name} address values could not be parsed reliably.",
                 evidence={"field_count": len(values), "malformed_count": malformed_count},
-            ))
+            )
         if header_name == "from" and len(parsed) > 1:
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code="MULTIPLE_FROM_MAILBOXES",
-                severity="medium",
                 explanation="The From field contains multiple mailbox identities.",
                 evidence={"mailbox_count": len(parsed)},
-            ))
+            )
         if header_name in {"sender", "return-path"} and len(parsed) > 1:
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code=f"MULTIPLE_{header_name.upper().replace('-', '_')}_MAILBOXES",
-                severity="medium",
                 explanation=f"The {header_name} field contains multiple mailbox identities.",
                 evidence={"mailbox_count": len(parsed)},
-            ))
+            )
 
     recipient_headers = (
         "to", "cc", "bcc", "delivered-to", "x-original-to",
@@ -728,28 +976,28 @@ def _addressing_details(
             "values_omitted": True,
         }
         if malformed_count:
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code=f"MALFORMED_{header_name.upper().replace('-', '_')}",
-                severity="low",
                 explanation=f"One or more {header_name} fields could not be parsed; recipient values are omitted.",
                 evidence={"field_count": len(values), "malformed_count": malformed_count},
-            ))
+            )
 
     from_values = parsed_by_header.get("from", [])
     if not from_values:
-        indicators.append(Indicator(
+        _append_quality_warning(
+            quality_warnings,
             code="MISSING_FROM",
-            severity="medium",
             explanation="The message has no usable From mailbox.",
-        ))
+        )
     from_domains = {item["domain"] for item in from_values}
     from_addresses = {item["address"].lower() for item in from_values}
     if len(from_addresses) > 1:
-        indicators.append(Indicator(
+        _append_quality_warning(
+            quality_warnings,
             code="CONFLICTING_FROM_VALUES",
-            severity="medium",
             explanation="Multiple different From mailbox identities were reported.",
-        ))
+        )
     for header_name, label in (
         ("sender", "Sender"),
         ("reply-to", "Reply-To"),
@@ -794,17 +1042,19 @@ def _addressing_details(
                     evidence={"field": header_name},
                 ))
 
+    comparisons = _identity_comparisons(parsed_by_header, summaries)
     addressing = {
         "identity_fields": summaries,
         "recipient_fields": recipient_fields,
     }
-    return addresses, addressing
+    return addresses, addressing, comparisons
 
 
 def _message_metadata(
     fields: list[tuple[str, str]],
     field_counts: Counter[str],
     indicators: list[Indicator],
+    quality_warnings: list[AnalysisQualityWarning],
 ) -> dict[str, Any]:
     date_values = _header_values(fields, "date")
     date_iso = None
@@ -812,11 +1062,11 @@ def _message_metadata(
     if date_values:
         date_iso, date_status = _parse_header_datetime(date_values[0])
         if date_status == "malformed":
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code="MALFORMED_DATE",
-                severity="medium",
                 explanation="The Date field could not be parsed as a valid RFC 5322 date.",
-            ))
+            )
         elif date_status == "timezone_missing":
             indicators.append(Indicator(
                 code="DATE_TIMEZONE_MISSING",
@@ -842,47 +1092,47 @@ def _message_metadata(
             explanation="No Message-ID field was present.",
         ))
     elif not message_id_valid:
-        indicators.append(Indicator(
+        _append_quality_warning(
+            quality_warnings,
             code="MALFORMED_MESSAGE_ID",
-            severity="low",
             explanation="The Message-ID field does not match the basic expected format.",
-        ))
+        )
     in_reply_to_values = _header_values(fields, "in-reply-to")
     references_values = _header_values(fields, "references")
     in_reply_to_ids, malformed_in_reply_to = _parse_message_id_values(in_reply_to_values)
     reference_ids, malformed_references = _parse_message_id_values(references_values)
     if malformed_in_reply_to:
-        indicators.append(Indicator(
+        _append_quality_warning(
+            quality_warnings,
             code="MALFORMED_IN_REPLY_TO",
-            severity="low",
             explanation="One or more In-Reply-To values did not contain a valid message identifier.",
-        ))
+        )
     if malformed_references:
-        indicators.append(Indicator(
+        _append_quality_warning(
+            quality_warnings,
             code="MALFORMED_REFERENCES",
-            severity="low",
             explanation="One or more References values did not contain a valid message identifier.",
-        ))
+        )
     resent_date_values = _header_values(fields, "resent-date")
     resent_date = None
     resent_date_status = "missing"
     if resent_date_values:
         resent_date, resent_date_status = _parse_header_datetime(resent_date_values[0])
         if resent_date_status == "malformed":
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code="MALFORMED_RESENT_DATE",
-                severity="low",
                 explanation="The Resent-Date field could not be parsed.",
-            ))
+            )
     resent_message_ids, malformed_resent_message_id = _parse_message_id_values(
         _header_values(fields, "resent-message-id")
     )
     if malformed_resent_message_id:
-        indicators.append(Indicator(
+        _append_quality_warning(
+            quality_warnings,
             code="MALFORMED_RESENT_MESSAGE_ID",
-            severity="low",
             explanation="The Resent-Message-ID field did not contain a valid message identifier.",
-        ))
+        )
 
     def field_value(name: str) -> str | None:
         values = _header_values(fields, name)
@@ -892,11 +1142,11 @@ def _message_metadata(
     content_type_details: dict[str, Any] = {}
     if content_type:
         if not re.match(r"\s*[^\s;/]+/[^\s;/]+", content_type):
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code="MALFORMED_CONTENT_TYPE",
-                severity="low",
                 explanation="The Content-Type field is not a valid MIME type/subtype.",
-            ))
+            )
         else:
             message = Message()
             message["Content-Type"] = content_type
@@ -976,14 +1226,15 @@ def analyze_headers(raw: str, settings: Settings) -> HeaderAnalysis:
     dkim_reports: list[dict[str, Any]] = []
     dmarc_reports: list[dict[str, Any]] = []
     indicators: list[Indicator] = []
+    quality_warnings: list[AnalysisQualityWarning] = []
     for record in auth_records:
         if record.malformed:
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code="MALFORMED_AUTHENTICATION_RESULTS",
-                severity="medium",
                 explanation="An Authentication-Results field contained a missing or malformed service ID or clause.",
                 evidence={"source": record.source},
-            ))
+            )
         for method in record.methods:
             report = {
                 "result": method.result,
@@ -1029,36 +1280,41 @@ def analyze_headers(raw: str, settings: Settings) -> HeaderAnalysis:
         and previous < following
         for previous, following in zip(received_timestamps, received_timestamps[1:])
     ):
-        indicators.append(Indicator(
+        _append_quality_warning(
+            quality_warnings,
             code="RECEIVED_HOP_TIME_ORDER",
-            severity="low",
             explanation="Received timestamps do not follow the expected newest-first header order.",
-        ))
+        )
 
     duplicate_singletons = {
         name: count for name, count in field_counts.items()
         if name in SINGLETON_HEADERS and count > 1
     }
     if duplicate_singletons:
-        indicators.append(Indicator(
+        _append_quality_warning(
+            quality_warnings,
             code="DUPLICATE_SINGLETON_HEADERS",
-            severity="medium",
             explanation="One or more singleton header fields occur more than once.",
             evidence={"fields": duplicate_singletons},
-        ))
+        )
         conflicting_singletons = [
             name for name in duplicate_singletons
             if len({value.strip().lower() for value in _header_values(fields, name)}) > 1
         ]
         if conflicting_singletons:
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code="CONFLICTING_SINGLETON_HEADER_VALUES",
-                severity="medium",
                 explanation="Duplicate singleton fields contain different values.",
                 evidence={"fields": conflicting_singletons},
-            ))
-    addresses, addressing = _addressing_details(fields, field_counts, indicators)
-    metadata = _message_metadata(fields, field_counts, indicators)
+            )
+    addresses, addressing, identity_comparisons = _addressing_details(
+        fields,
+        field_counts,
+        indicators,
+        quality_warnings,
+    )
+    metadata = _message_metadata(fields, field_counts, indicators, quality_warnings)
     if received_hops and metadata.get("date"):
         first_received = next(
             (hop["timestamp"] for hop in received_hops if hop["timestamp"]),
@@ -1102,34 +1358,34 @@ def analyze_headers(raw: str, settings: Settings) -> HeaderAnalysis:
     }
 
     if malformed_lines:
-        indicators.append(Indicator(
+        _append_quality_warning(
+            quality_warnings,
             code="MALFORMED_HEADER_LINES",
-            severity="medium",
             explanation="One or more header lines were malformed or were not valid continuations.",
             evidence={"line_count": malformed_lines},
-        ))
+        )
     for hop_index, hop in enumerate(received_hops, start=1):
         if hop["malformed"]:
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code="MALFORMED_RECEIVED_FIELD",
-                severity="low",
                 explanation="A Received field did not contain a parseable receiving host and route details.",
                 evidence={"hop": hop_index},
-            ))
+            )
         if hop["timestamp_status"] == "malformed":
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code="MALFORMED_RECEIVED_DATE",
-                severity="low",
                 explanation="A Received field contained an invalid date.",
                 evidence={"hop": hop_index},
-            ))
+            )
         if any(ip["status"] == "malformed" for ip in hop["ip_addresses"]):
-            indicators.append(Indicator(
+            _append_quality_warning(
+                quality_warnings,
                 code="MALFORMED_RECEIVED_IP",
-                severity="medium",
-                explanation="A Received field contained an IP-like value that is not a valid address.",
+                explanation="A value in a Received from/by address position was not a valid IP address.",
                 evidence={"hop": hop_index},
-            ))
+            )
     for method, reports in (
         ("SPF", spf_reports),
         ("DKIM", dkim_reports),
@@ -1156,7 +1412,21 @@ def analyze_headers(raw: str, settings: Settings) -> HeaderAnalysis:
         "Domain comparisons use normalized exact domains only; no public-suffix organizational-domain or Unicode-confusable algorithm is used.",
     ]
     if limited:
+        _append_quality_warning(
+            quality_warnings,
+            code="PARSER_LIMIT_REACHED",
+            explanation="Input exceeded the parser size or field limit; findings may be incomplete.",
+        )
         limitations.append("Input exceeded the parser size or field limit; findings may be incomplete.")
+    if not fields:
+        _append_quality_warning(
+            quality_warnings,
+            code="NO_PARSEABLE_HEADERS",
+            explanation=(
+                "Internet headers were unavailable or no header fields could be parsed; "
+                "header-based checks could not be completed."
+            ),
+        )
 
     spf_status = _check_status(spf_reports)
     dkim_status = _check_status(dkim_reports)
@@ -1193,8 +1463,32 @@ def analyze_headers(raw: str, settings: Settings) -> HeaderAnalysis:
                 "Provider-specific headers are contextual signals only and are not authentication evidence."
             ),
         ))
+    if fields:
+        summary = (
+            "Available internet headers were parsed. "
+            "SPF/DKIM/DMARC/ARC were not independently verified unless explicitly marked as verified."
+        )
+    elif raw:
+        summary = "Supplied internet header data contained no parseable fields."
+    else:
+        summary = (
+            "No internet headers were available to parse. Authentication was not independently verified."
+        )
+    if quality_warnings:
+        quality_codes = {warning.code for warning in quality_warnings}
+        if "NO_PARSEABLE_HEADERS" in quality_codes:
+            summary += " Header-based checks were unavailable; review the analysis quality warnings."
+        elif any(
+            code.startswith("MALFORMED_") or code == "PARSER_LIMIT_REACHED"
+            for code in quality_codes
+        ):
+            summary += " Some header fields could not be interpreted; review the analysis quality warnings."
+        elif "MISSING_FROM" in quality_codes:
+            summary += " Some identity fields were missing; review the analysis quality warnings."
+        else:
+            summary += " Header fields were duplicated or inconsistent; review the analysis quality warnings."
     return HeaderAnalysis(
-        status="partial" if limited or malformed_lines or not fields else "completed",
+        status="partial" if quality_warnings else "completed",
         headers_present=bool(fields),
         authentication_results=auth_records,
         spf=spf,
@@ -1202,18 +1496,13 @@ def analyze_headers(raw: str, settings: Settings) -> HeaderAnalysis:
         dmarc=dmarc,
         arc=arc,
         normalized_identity=identity,
+        identity_comparisons=identity_comparisons,
         addressing=addressing,
         message_metadata=metadata,
         received_hops=received_hops,
         provider_signals=_parse_provider_signals(fields, settings),
         indicators=indicators,
-        summary=(
-            "Available internet headers were parsed. "
-            "SPF/DKIM/DMARC/ARC were not independently verified unless explicitly marked as verified."
-            if fields
-            else "Supplied internet header data contained no parseable fields."
-            if raw
-            else "No internet headers were available to parse. Authentication was not independently verified."
-        ),
+        analysis_quality=quality_warnings,
+        summary=summary,
         limitations=list(dict.fromkeys(limitations)),
     )
