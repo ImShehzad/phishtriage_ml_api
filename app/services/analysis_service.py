@@ -2,6 +2,7 @@ import logging
 
 from app.core.config import Settings
 from app.schemas.analysis import (
+    AttachmentAnalysisCapabilities,
     AttachmentFinding,
     EmailAnalysisRequest,
     EmailAnalysisResponse,
@@ -208,6 +209,18 @@ def analyze_email(
         analysis_quality=headers.analysis_quality,
         routing_indicators=headers.received_hops,
         attachment_findings=attachments,
+        attachment_analysis_capabilities=AttachmentAnalysisCapabilities(
+            enabled=bool(settings.attachment_analysis_token),
+            scanner_configured=bool(settings.attachment_scanner_host),
+            scanner_provider="ClamAV" if settings.attachment_scanner_host else None,
+            scanner_is_external=(
+                bool(settings.attachment_scanner_host)
+                and settings.attachment_scanner_is_external
+            ),
+            max_files=settings.attachment_max_files,
+            max_file_bytes=settings.attachment_max_file_bytes,
+            max_request_bytes=settings.attachment_max_request_bytes,
+        ),
         limitations=list(dict.fromkeys(limitations + checks_not_performed)),
         checks_performed=checks_performed,
         checks_not_performed=checks_not_performed,

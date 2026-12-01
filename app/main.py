@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
@@ -7,10 +8,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.routers.attachments import AttachmentRateLimiter, router as attachments_router
 from app.api.routers.analysis import router as analysis_router
 from app.api.routers.compatibility import router as compatibility_router
 from app.api.routers.health import router as health_router
 from app.core.config import Settings, get_settings
+from app.core.middleware import AttachmentRequestGuardMiddleware
 from app.services.model_service import ModelService
 
 
@@ -41,12 +44,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.state.settings = settings
+app.state.attachment_rate_limiter = AttachmentRateLimiter()
+app.state.attachment_scan_semaphore = asyncio.Semaphore(2)
+app.add_middleware(AttachmentRequestGuardMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.cors_origins),
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -64,4 +70,5 @@ async def validation_error_handler(request, exc: RequestValidationError) -> JSON
 
 app.include_router(health_router)
 app.include_router(analysis_router)
+app.include_router(attachments_router)
 app.include_router(compatibility_router)

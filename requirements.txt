@@ -12,4 +12,5 @@ threadpoolctl==3.6.0
 tzdata==2026.3
 uvicorn==0.54.0
 httpx==0.28.1
+python-multipart==0.0.34
 pytest==8.3.4

@@ -174,6 +174,40 @@ class AttachmentFinding(APIModel):
     reasons: list[str] = Field(default_factory=list)
 
 
+class AttachmentAnalysisCapabilities(APIModel):
+    enabled: bool
+    scanner_configured: bool
+    scanner_provider: Optional[str] = None
+    scanner_is_external: bool
+    max_files: int
+    max_file_bytes: int
+    max_request_bytes: int
+
+
+class AttachmentScanResult(APIModel):
+    filename: str
+    size: int
+    declared_mime_type: str
+    detected_file_type: str
+    sha256: Optional[str] = None
+    scan_status: Literal["scanned", "not_scanned", "unsupported", "failed", "pending"]
+    verdict: Literal[
+        "malicious",
+        "suspicious",
+        "no_known_threat_detected",
+        "unknown",
+    ]
+    scanner: Optional[str] = None
+    scan_time_ms: Optional[int] = None
+    findings: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    sent_to_external_provider: bool = False
+
+
+class AttachmentAnalysisResponse(APIModel):
+    results: list[AttachmentScanResult]
+
+
 class EmailAnalysisResponse(APIModel):
     status: Literal["completed", "partial", "failed"]
     verdict: Literal["suspicious", "review", "no_obvious_signals", "unknown"]
@@ -187,6 +221,7 @@ class EmailAnalysisResponse(APIModel):
     analysis_quality: list[AnalysisQualityWarning] = Field(default_factory=list)
     routing_indicators: list[dict[str, Any]] = Field(default_factory=list)
     attachment_findings: list[AttachmentFinding] = Field(default_factory=list)
+    attachment_analysis_capabilities: AttachmentAnalysisCapabilities
     limitations: list[str] = Field(default_factory=list)
     checks_performed: list[str] = Field(default_factory=list)
     checks_not_performed: list[str] = Field(default_factory=list)

@@ -141,6 +141,90 @@ coverage warnings are returned in `analysis_quality`, separate from
 threat-related header indicators. When those warnings limit interpretation, the
 overall summary qualifies the assessment and points readers to the warnings.
 
+### Attachment content analysis
+
+`POST /api/v1/analyze/attachments` accepts `multipart/form-data` with one or
+more repeated `files` fields and an `external_provider_consent` field. The
+taskpane calls this endpoint only after the user checks the attachment-content
+consent box. Its separate `Authorization: Bearer ...` token is required; the
+endpoint returns `503` until `ATTACHMENT_ANALYSIS_TOKEN` is configured and
+returns `401` for missing or incorrect tokens. Use a randomly generated token
+of at least 32 characters, store it only in backend environment configuration,
+and share it with users through an approved secure channel. It is entered into
+the taskpane at runtime and is not included in the add-in bundle or persisted
+by the application. CORS is not authentication.
+
+The response contains one result per uploaded file, including the sanitized
+filename, size, declared MIME type, signature-detected type, SHA-256,
+`scan_status`, verdict, scanner, scan time, findings, limitations, and
+`sent_to_external_provider`. A verdict of `no_known_threat_detected` is not a
+guarantee that a file is safe. Without a configured scanner the result is
+`not_scanned` / `unknown` unless static checks found a reason for review;
+hashing and file-type detection alone never produce a clean verdict.
+
+The combined email response includes `attachment_analysis_capabilities` so
+the taskpane can show whether uploads are enabled, which scanner is
+configured, whether it is external, and the active count/size limits. File
+content results are returned only by the multipart endpoint; they do not
+replace or rerun header, URL, or model analysis.
+
+By default no antivirus scanner is configured. To use a self-hosted ClamAV
+daemon, configure `CLAMAV_HOST` and `CLAMAV_PORT` (default `3310`) to an
+operator-managed `clamd` service reachable only over a trusted private network.
+The backend uses ClamAV's `INSTREAM` protocol; no ClamAV Python package or
+VirusTotal/MalwareBazaar integration is used. Do not expose `clamd` to the
+public internet. If the configured scanner is outside the backend's trusted
+environment, also set `ATTACHMENT_SCANNER_IS_EXTERNAL=true`; the taskpane then
+requires a separate external-scanner consent and the response records whether
+the file was submitted. External submission is otherwise disabled. The user
+must consent before the backend contacts that scanner.
+
+Configurable defaults and limits:
+
+| Setting | Default | Purpose |
+| --- | ---: | --- |
+| `ATTACHMENT_ANALYSIS_TOKEN` | unset (uploads disabled) | Bearer credential; minimum 32 characters |
+| `ATTACHMENT_MAX_FILES` | 10 | Files per multipart request |
+| `ATTACHMENT_MAX_FILE_BYTES` | 10 MiB | Maximum individual file size |
+| `ATTACHMENT_MAX_REQUEST_BYTES` | 24 MiB | Entire HTTP request body, including multipart framing |
+| `ATTACHMENT_REQUEST_TIMEOUT_SECONDS` | 45 | Total upload and analysis request time |
+| `ATTACHMENT_RATE_LIMIT_COUNT` | 10 | Authenticated upload requests per client IP |
+| `ATTACHMENT_RATE_LIMIT_WINDOW_SECONDS` | 60 | In-process rate-limit window |
+| `CLAMAV_HOST` | unset | ClamAV service hostname; unset means scanner unavailable |
+| `CLAMAV_PORT` | 3310 | ClamAV `clamd` TCP port |
+| `CLAMAV_TIMEOUT_SECONDS` | 15 | Per-file scanner timeout |
+| `ATTACHMENT_SCANNER_IS_EXTERNAL` | false | Require explicit external-scanner consent |
+| `ATTACHMENT_ARCHIVE_MAX_FILES` | 100 | Nested ZIP entries inspected |
+| `ATTACHMENT_ARCHIVE_MAX_EXPANDED_BYTES` | 50,000,000 | Maximum expanded ZIP content inspected |
+| `ATTACHMENT_ARCHIVE_MAX_DEPTH` | 3 | Maximum nested ZIP depth |
+| `ATTACHMENT_ARCHIVE_TIMEOUT_SECONDS` | 3 | Static archive-inspection time limit |
+
+The rate limiter is process-local; multi-worker or multi-instance production
+deployments must also enforce a shared per-user/IP limit at their authenticated
+gateway. Configure the backend's temporary directory with private OS
+permissions. Multipart parsing uses request-scoped temporary spooling; the
+form is closed after analysis (including error responses), and this application
+does not persist uploaded files or log their contents. OS temporary storage,
+swap, backups, and infrastructure snapshots remain subject to operator
+controls.
+
+The Outlook client uses `getAttachmentContentAsync` only when Office.js reports
+Mailbox requirement set 1.8 and the method is available. The add-in manifest
+retains its lower minimum so older clients can still run email/header analysis;
+on those clients, content retrieval is explicitly unsupported. Base64, EML,
+and iCalendar content are handled as file bytes/text. A returned URL or cloud
+attachment is never fetched by the backend and is labeled not scanned.
+Retrieval errors and unsupported formats are shown per file without clearing
+the existing email, URL, model, or header results.
+
+Signature/type checks, SHA-256, executable/script indicators, Office macro and
+active-content names, PDF active-content markers, and bounded nested ZIP
+inspection are static checks, not malware verdicts. ZIP entries are inspected
+in memory without extracting to a path; nested count, expanded bytes, depth,
+and time are capped. Other archive formats may be scanned by configured
+ClamAV, but their nested contents are not statically inspected here. Files are
+never executed.
+
 No real captured message headers or `.eml` fixtures were present when this
 configuration was reviewed. The `mx.example` values in examples are
 illustrative only; no provider authserv-id is assumed or trusted by default.
@@ -204,7 +288,9 @@ from API responses.
 
 Set `CORS_ORIGINS` to a comma-separated list of exact HTTPS taskpane origins.
 The default allows only localhost development origins; production must
-explicitly configure the hosted add-in origin. Wildcard origins are not used.
+explicitly configure the hosted add-in origin. CORS allows `Authorization`
+and `Content-Type` for the protected multipart route and email JSON route;
+wildcard origins are not used.
 `PHISHTRIAGE_MODEL_DIR` may override the default artifact directory.
 
 ## Compatibility routes
@@ -220,8 +306,12 @@ endpoint.
 python -m pytest -q
 ```
 
-Tests use synthetic headers and the existing model artifacts for API contract
-checks. They cover exact authserv-id matching, independent SPF/DKIM/DMARC
+Tests use synthetic headers, synthetic files, mocked scanner results, and the
+existing model artifacts for API contract checks. They cover upload
+authentication, file/count/request limits, filename sanitation, SHA-256,
+type/MIME mismatches, scanner outcomes, external-consent gating, malformed
+archives, and nested archive limits. They also cover exact authserv-id
+matching, independent SPF/DKIM/DMARC
 clauses, malformed and untrusted reports, comments/quoted/folded/duplicate
 fields, SPF result states, conflicting/multiple DKIM results, ARC parsing
 without validation, identity/routing indicators, Microsoft fields,
@@ -231,5 +321,7 @@ routes, combined output, and risk/attachment limitations.
 The implementation parses selected RFC 5322/8601/7208/6376/9989/8617
 structures. It compares normalized full domains, not organizational domains;
 does not use a public-suffix database or a Unicode-confusable algorithm; does
-not fetch DNS keys/policies; and does not scan attachment contents or check
-URL reputation. It is not RFC certified.
+not fetch DNS keys/policies; does not statically inspect nested RAR, 7z, TAR,
+or GZIP contents; and does not check URL reputation. ClamAV is optional and
+must be configured by the deployment operator. A scanner result is limited to
+that provider's detection at scan time. Header parsing is not RFC certified.
