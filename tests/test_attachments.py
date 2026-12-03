@@ -1,9 +1,13 @@
 import asyncio
 import hashlib
+import os
+import socket
+import threading
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
+from starlette import formparsers
 from fastapi.testclient import TestClient
 
 from app.api.routers.attachments import AttachmentRateLimiter
@@ -38,7 +42,7 @@ def client():
     app.state.settings = settings(attachment_analysis_token=UPLOAD_TOKEN)
     app.state.attachment_rate_limiter = AttachmentRateLimiter()
     try:
-        with TestClient(app) as test_client:
+        with TestClient(app, raise_server_exceptions=False) as test_client:
             yield test_client
     finally:
         app.state.settings = original_settings
@@ -60,6 +64,30 @@ def _upload(client, files, data=None):
         files=files,
         data=data or {"external_provider_consent": "false"},
     )
+
+
+def _track_upload_spools(monkeypatch):
+    created = []
+    original = formparsers.SpooledTemporaryFile
+
+    def tracked_spooled_file(*args, **kwargs):
+        uploaded_file = original(*args, **kwargs)
+        created.append(uploaded_file)
+        return uploaded_file
+
+    monkeypatch.setattr(formparsers, "SpooledTemporaryFile", tracked_spooled_file)
+    return created
+
+
+def _assert_upload_spools_removed(upload_spools):
+    assert upload_spools
+    assert any(spool._rolled for spool in upload_spools)
+    for spool in upload_spools:
+        assert spool.closed
+        if spool._rolled:
+            path = getattr(spool._file, "name", None)
+            if isinstance(path, str):
+                assert not os.path.exists(path)
 
 
 def test_multipart_upload_hashes_and_sanitizes_filename(client):
@@ -114,7 +142,7 @@ def test_upload_enforces_per_file_count_and_request_size_limits(client):
             [("files", ("large.bin", b"1234", "application/octet-stream"))],
         )
         assert too_large.status_code == 200
-        assert too_large.json()["results"][0]["scan_status"] == "failed"
+        assert too_large.json()["results"][0]["scan_status"] == "not_scanned"
         assert "size limit" in too_large.json()["results"][0]["findings"][0]
 
         app.state.settings = settings(
@@ -179,6 +207,8 @@ def test_extension_and_mime_mismatch_are_reported_from_content():
     ("scanner_result", "expected_verdict"),
     [
         ("malicious", "malicious"),
+        ("suspicious", "suspicious"),
+        ("clean", "no_known_threat_detected"),
         ("no_known_threat_detected", "no_known_threat_detected"),
     ],
 )
@@ -210,6 +240,194 @@ def test_static_pdf_finding_keeps_no_known_threat_from_being_overstated():
     assert result.scan_status == "scanned"
     assert result.verdict == "suspicious"
     assert any("active-content marker" in item for item in result.findings)
+
+
+def test_empty_and_malformed_attachments_never_receive_a_clean_result():
+    empty = analyze_attachment(
+        "empty.txt",
+        "text/plain",
+        b"",
+        settings(attachment_scanner_host="clamav.internal"),
+        scanner=lambda data, host, port, timeout: "clean",
+    )
+    malformed = analyze_attachment(
+        "broken.zip",
+        "application/zip",
+        b"PK\x03\x04broken",
+        settings(attachment_scanner_host="clamav.internal"),
+        scanner=lambda data, host, port, timeout: "clean",
+    )
+
+    assert empty.scan_status == "unsupported"
+    assert empty.verdict == "unknown"
+    assert malformed.scan_status == "scanned"
+    assert malformed.verdict == "suspicious"
+    assert any("malformed" in finding for finding in malformed.findings)
+
+
+def test_scanner_timeout_and_invalid_result_are_scan_failed():
+    configured = settings(attachment_scanner_host="clamav.internal")
+
+    def timed_out(data, host, port, timeout):
+        raise TimeoutError("scanner timed out")
+
+    timed_out_result = analyze_attachment(
+        "note.txt",
+        "text/plain",
+        b"synthetic attachment",
+        configured,
+        scanner=timed_out,
+    )
+    invalid_result = analyze_attachment(
+        "note.txt",
+        "text/plain",
+        b"synthetic attachment",
+        configured,
+        scanner=lambda data, host, port, timeout: "unexpected",
+    )
+
+    assert timed_out_result.scan_status == "scan_failed"
+    assert timed_out_result.verdict == "unknown"
+    assert invalid_result.scan_status == "scan_failed"
+    assert invalid_result.verdict == "unknown"
+
+
+def test_clamav_health_probe_uses_ping_and_fails_closed(monkeypatch):
+    commands = []
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def settimeout(self, timeout):
+            pass
+
+        def sendall(self, value):
+            commands.append(value)
+
+        def recv(self, size):
+            return b"PONG\0"
+
+    monkeypatch.setattr(
+        attachment_service.socket,
+        "create_connection",
+        lambda address, timeout: FakeConnection(),
+    )
+    assert attachment_service.clamav_is_available("clamav.internal", 3310, 1)
+    assert commands == [b"zPING\0"]
+
+    def unavailable(address, timeout):
+        raise socket.timeout()
+
+    monkeypatch.setattr(attachment_service.socket, "create_connection", unavailable)
+    assert not attachment_service.clamav_is_available("clamav.internal", 3310, 1)
+    assert not attachment_service.clamav_is_available("", 3310, 1)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_status"),
+    [
+        ("success", 200),
+        ("scanner_failure", 200),
+        ("timeout", 200),
+        ("unexpected_exception", 500),
+    ],
+)
+def test_multipart_temp_files_close_after_success_and_scan_errors(
+    client, monkeypatch, outcome, expected_status
+):
+    upload_spools = _track_upload_spools(monkeypatch)
+    original_settings = app.state.settings
+    app.state.settings = settings(
+        attachment_analysis_token=UPLOAD_TOKEN,
+        attachment_scanner_host="clamav.internal",
+        attachment_max_file_bytes=2_000_000,
+        attachment_max_request_bytes=3_000_000,
+    )
+    content = b"synthetic test data " * 60_000
+
+    if outcome == "success":
+        monkeypatch.setattr(
+            attachment_service,
+            "scan_with_clamav",
+            lambda data, host, port, timeout: "clean",
+        )
+    elif outcome == "scanner_failure":
+        monkeypatch.setattr(
+            attachment_service,
+            "scan_with_clamav",
+            lambda data, host, port, timeout: (_ for _ in ()).throw(
+                attachment_service.ScannerScanError(True)
+            ),
+        )
+    elif outcome == "timeout":
+        def timed_out(address, timeout):
+            raise socket.timeout()
+
+        monkeypatch.setattr(attachment_service.socket, "create_connection", timed_out)
+    else:
+        monkeypatch.setattr(
+            attachment_service,
+            "scan_with_clamav",
+            lambda data, host, port, timeout: (_ for _ in ()).throw(
+                ValueError("unexpected test exception")
+            ),
+        )
+
+    try:
+        response = _upload(
+            client,
+            [("files", ("synthetic.bin", content, "application/octet-stream"))],
+        )
+    finally:
+        app.state.settings = original_settings
+
+    assert response.status_code == expected_status
+    if outcome == "scanner_failure" or outcome == "timeout":
+        assert response.json()["results"][0]["scan_status"] == "scan_failed"
+    _assert_upload_spools_removed(upload_spools)
+
+
+def test_multipart_temp_files_close_when_request_is_cancelled(client, monkeypatch):
+    upload_spools = _track_upload_spools(monkeypatch)
+    original_settings = app.state.settings
+    original_limiter = app.state.attachment_rate_limiter
+    app.state.settings = settings(
+        attachment_analysis_token=UPLOAD_TOKEN,
+        attachment_scanner_host="clamav.internal",
+        attachment_max_file_bytes=2_000_000,
+        attachment_max_request_bytes=3_000_000,
+        attachment_request_timeout_seconds=2,
+    )
+    app.state.attachment_rate_limiter = AttachmentRateLimiter()
+    scanner_started = threading.Event()
+    release_scanner = threading.Event()
+    scanner_finished = threading.Event()
+
+    def slow_scan(data, host, port, timeout):
+        scanner_started.set()
+        release_scanner.wait(5)
+        scanner_finished.set()
+        return "clean"
+
+    monkeypatch.setattr(attachment_service, "scan_with_clamav", slow_scan)
+    try:
+        response = _upload(
+            client,
+            [("files", ("synthetic.bin", b"synthetic " * 110_000, "application/octet-stream"))],
+        )
+    finally:
+        release_scanner.set()
+        app.state.settings = original_settings
+        app.state.attachment_rate_limiter = original_limiter
+
+    assert response.status_code == 408
+    assert scanner_started.is_set()
+    assert scanner_finished.wait(2)
+    _assert_upload_spools_removed(upload_spools)
 
 
 def test_external_scanner_requires_consent_before_invocation():
@@ -394,5 +612,49 @@ def test_email_response_reports_attachment_capabilities_without_uploading_conten
     capabilities = response.json()["attachment_analysis_capabilities"]
     assert capabilities["enabled"] is True
     assert capabilities["scanner_configured"] is False
+    assert capabilities["scanner_available"] is False
     assert capabilities["scanner_is_external"] is False
     assert response.json()["url_analysis"]["url_count"] == 0
+
+
+@pytest.mark.parametrize("scanner_available", [True, False])
+def test_health_and_email_capabilities_report_scanner_availability(
+    client, monkeypatch, scanner_available
+):
+    from app.api.routers import health as health_router
+    from app.services import analysis_service
+
+    monkeypatch.setattr(
+        health_router,
+        "clamav_is_available",
+        lambda host, port, timeout: scanner_available,
+    )
+    monkeypatch.setattr(
+        analysis_service,
+        "clamav_is_available",
+        lambda host, port, timeout: scanner_available,
+    )
+    original_settings = app.state.settings
+    app.state.settings = settings(
+        attachment_analysis_token=UPLOAD_TOKEN,
+        attachment_scanner_host="scanner.internal",
+    )
+    try:
+        health = client.get("/health")
+        analysis = client.post(
+            "/api/v1/analyze/email",
+            json={"subject": "Notice", "body": "Text"},
+        )
+    finally:
+        app.state.settings = original_settings
+
+    assert health.status_code == 200
+    assert health.json()["scanner_configured"] is True
+    assert health.json()["scanner_available"] is scanner_available
+    assert health.json()["scanner_provider"] == "ClamAV"
+    assert "scanner.internal" not in health.text
+    assert analysis.status_code == 200
+    assert (
+        analysis.json()["attachment_analysis_capabilities"]["scanner_available"]
+        is scanner_available
+    )

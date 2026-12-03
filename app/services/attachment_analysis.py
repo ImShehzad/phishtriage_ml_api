@@ -52,7 +52,12 @@ PDF_ACTIVE_CONTENT = (
 
 
 class ScannerScanResult(NamedTuple):
-    verdict: str
+    verdict: Literal[
+        "clean",
+        "no_known_threat_detected",
+        "suspicious",
+        "malicious",
+    ]
     content_submitted: bool
 
 
@@ -284,17 +289,33 @@ def _static_findings(
 
 def scan_with_clamav(data: bytes, host: str, port: int, timeout: int) -> ScannerScanResult:
     content_submitted = False
+    deadline = time.monotonic() + timeout
     try:
         with socket.create_connection((host, port), timeout=timeout) as connection:
-            connection.settimeout(timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            connection.settimeout(remaining)
             connection.sendall(b"zINSTREAM\0")
             for offset in range(0, len(data), 65_536):
                 chunk = data[offset : offset + 65_536]
                 content_submitted = True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                connection.settimeout(remaining)
                 connection.sendall(struct.pack("!I", len(chunk)) + chunk)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            connection.settimeout(remaining)
             connection.sendall(b"\0\0\0\0")
             response = bytearray()
             while len(response) <= 1024:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                connection.settimeout(remaining)
                 chunk = connection.recv(1024)
                 if not chunk:
                     break
@@ -312,12 +333,25 @@ def scan_with_clamav(data: bytes, host: str, port: int, timeout: int) -> Scanner
     raise ScannerScanError(content_submitted)
 
 
+def clamav_is_available(host: str, port: int, timeout: int) -> bool:
+    if not host:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as connection:
+            connection.settimeout(timeout)
+            connection.sendall(b"zPING\0")
+            response = connection.recv(32)
+    except (OSError, TimeoutError):
+        return False
+    return response.rstrip(b"\0\r\n ") == b"PONG"
+
+
 def failed_upload_result(
     filename: str,
     size: int,
     declared_mime_type: str,
     explanation: str,
-    status: Literal["failed", "unsupported", "not_scanned"] = "failed",
+    status: Literal["unsupported", "not_scanned"] = "not_scanned",
 ) -> AttachmentScanResult:
     return AttachmentScanResult(
         filename=sanitize_filename(filename),
@@ -422,7 +456,7 @@ def analyze_attachment(
             declared_mime_type=declared_mime,
             detected_file_type=detected_type,
             sha256=digest,
-            scan_status="failed",
+            scan_status="scan_failed",
             verdict="suspicious" if findings else "unknown",
             scanner="ClamAV",
             scan_time_ms=elapsed,
@@ -440,7 +474,7 @@ def analyze_attachment(
             declared_mime_type=declared_mime,
             detected_file_type=detected_type,
             sha256=digest,
-            scan_status="failed",
+            scan_status="scan_failed",
             verdict="suspicious" if findings else "unknown",
             scanner="ClamAV",
             scan_time_ms=elapsed,
@@ -450,14 +484,19 @@ def analyze_attachment(
         )
 
     elapsed = round((time.monotonic() - started) * 1000)
-    if scanner_result not in {"malicious", "no_known_threat_detected"}:
+    if scanner_result not in {
+        "clean",
+        "malicious",
+        "no_known_threat_detected",
+        "suspicious",
+    }:
         return AttachmentScanResult(
             filename=safe_name,
             size=len(data),
             declared_mime_type=declared_mime,
             detected_file_type=detected_type,
             sha256=digest,
-            scan_status="failed",
+            scan_status="scan_failed",
             verdict="suspicious" if findings else "unknown",
             scanner="ClamAV",
             scan_time_ms=elapsed,
@@ -469,11 +508,13 @@ def analyze_attachment(
         )
     if scanner_result == "malicious":
         findings.append("ClamAV detected a known threat.")
+    elif scanner_result == "suspicious":
+        findings.append("ClamAV flagged the file for review.")
     verdict = (
         "malicious"
         if scanner_result == "malicious"
         else "suspicious"
-        if findings
+        if findings or scanner_result == "suspicious"
         else "no_known_threat_detected"
     )
     return AttachmentScanResult(

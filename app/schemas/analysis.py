@@ -177,6 +177,7 @@ class AttachmentFinding(APIModel):
 class AttachmentAnalysisCapabilities(APIModel):
     enabled: bool
     scanner_configured: bool
+    scanner_available: bool
     scanner_provider: Optional[str] = None
     scanner_is_external: bool
     max_files: int
@@ -190,7 +191,13 @@ class AttachmentScanResult(APIModel):
     declared_mime_type: str
     detected_file_type: str
     sha256: Optional[str] = None
-    scan_status: Literal["scanned", "not_scanned", "unsupported", "failed", "pending"]
+    scan_status: Literal[
+        "scanned",
+        "not_scanned",
+        "unsupported",
+        "scan_failed",
+        "pending",
+    ]
     verdict: Literal[
         "malicious",
         "suspicious",
@@ -230,6 +237,9 @@ class EmailAnalysisResponse(APIModel):
 class HealthResponse(APIModel):
     status: Literal["healthy", "degraded"]
     model_loaded: bool
+    scanner_configured: bool
+    scanner_available: bool
+    scanner_provider: Optional[str] = None
 
 
 class CompatibilityPredictionResponse(APIModel):

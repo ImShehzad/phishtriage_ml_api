@@ -8,6 +8,7 @@ from app.schemas.analysis import (
     EmailAnalysisResponse,
     MLClassification,
 )
+from app.services.attachment_analysis import clamav_is_available
 from app.services.header_analysis import analyze_headers
 from app.services.model_service import ModelService
 from app.services.url_analysis import analyze_urls
@@ -97,6 +98,12 @@ def analyze_email(
         limitations.append("The classifier is unavailable because its required model artifacts did not load.")
 
     risky_attachment = any(item.status == "review" for item in attachments)
+    scanner_configured = bool(settings.attachment_scanner_host)
+    scanner_available = scanner_configured and clamav_is_available(
+        settings.attachment_scanner_host,
+        settings.attachment_scanner_port,
+        settings.attachment_scanner_health_timeout_seconds,
+    )
     verdict, risk_level = _combine_risk(
         prediction,
         decision_score,
@@ -211,11 +218,11 @@ def analyze_email(
         attachment_findings=attachments,
         attachment_analysis_capabilities=AttachmentAnalysisCapabilities(
             enabled=bool(settings.attachment_analysis_token),
-            scanner_configured=bool(settings.attachment_scanner_host),
-            scanner_provider="ClamAV" if settings.attachment_scanner_host else None,
+            scanner_configured=scanner_configured,
+            scanner_available=scanner_available,
+            scanner_provider="ClamAV" if scanner_configured else None,
             scanner_is_external=(
-                bool(settings.attachment_scanner_host)
-                and settings.attachment_scanner_is_external
+                scanner_configured and settings.attachment_scanner_is_external
             ),
             max_files=settings.attachment_max_files,
             max_file_bytes=settings.attachment_max_file_bytes,

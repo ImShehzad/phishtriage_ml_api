@@ -52,6 +52,7 @@ class Settings:
     attachment_scanner_port: int = 3310
     attachment_scanner_is_external: bool = False
     attachment_scanner_timeout_seconds: int = 15
+    attachment_scanner_health_timeout_seconds: int = 2
     attachment_archive_max_files: int = 100
     attachment_archive_max_expanded_bytes: int = 50_000_000
     attachment_archive_max_depth: int = 3
@@ -108,6 +109,9 @@ def get_settings() -> Settings:
         attachment_scanner_is_external=_bool_setting("ATTACHMENT_SCANNER_IS_EXTERNAL"),
         attachment_scanner_timeout_seconds=_int_setting(
             "CLAMAV_TIMEOUT_SECONDS", 15, 1, 120
+        ),
+        attachment_scanner_health_timeout_seconds=_int_setting(
+            "CLAMAV_HEALTH_TIMEOUT_SECONDS", 2, 1, 15
         ),
         attachment_archive_max_files=_int_setting(
             "ATTACHMENT_ARCHIVE_MAX_FILES", 100, 1, 10_000

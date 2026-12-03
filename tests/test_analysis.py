@@ -492,12 +492,24 @@ def test_combined_api_response_and_model_details_are_private(client):
 def test_versioned_headers_health_and_compatibility_contracts(client):
     health = client.get("/health")
     assert health.status_code == 200
-    assert health.json() == {"status": "healthy", "model_loaded": True}
+    assert health.json() == {
+        "status": "healthy",
+        "model_loaded": True,
+        "scanner_configured": False,
+        "scanner_available": False,
+        "scanner_provider": None,
+    }
     loaded_service = app.state.model_service
     app.state.model_service = None
     try:
         degraded = client.get("/health")
-        assert degraded.json() == {"status": "degraded", "model_loaded": False}
+        assert degraded.json() == {
+            "status": "degraded",
+            "model_loaded": False,
+            "scanner_configured": False,
+            "scanner_available": False,
+            "scanner_provider": None,
+        }
     finally:
         app.state.model_service = loaded_service
 

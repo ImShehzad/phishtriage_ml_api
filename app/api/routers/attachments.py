@@ -148,12 +148,13 @@ async def analyze_attachments(
                         "File exceeds the configured per-file size limit; it was not scanned.",
                     )
                 )
+                del data
                 continue
 
-            semaphore: asyncio.Semaphore = request.app.state.attachment_scan_semaphore
-            async with semaphore:
-                results.append(
-                    await asyncio.to_thread(
+            try:
+                semaphore: asyncio.Semaphore = request.app.state.attachment_scan_semaphore
+                async with semaphore:
+                    result = await asyncio.to_thread(
                         analyze_attachment,
                         filename,
                         declared_mime,
@@ -161,5 +162,7 @@ async def analyze_attachments(
                         settings,
                         external_provider_consent=external_consent,
                     )
-                )
+                results.append(result)
+            finally:
+                del data
         return AttachmentAnalysisResponse(results=results)

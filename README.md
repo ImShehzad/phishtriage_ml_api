@@ -11,7 +11,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 The existing model and vectorizer remain at
 `models/phase2_ml_baselines/`. They are loaded once during application startup.
 `GET /health` reports `model_loaded` and a healthy/degraded state without
-returning artifact paths or model implementation details.
+returning artifact paths or model implementation details. It also reports
+whether ClamAV is configured and whether the daemon answered a live `PING`
+probe; scanner host, port, and credentials are never returned.
 
 ## API
 
@@ -161,6 +163,12 @@ filename, size, declared MIME type, signature-detected type, SHA-256,
 guarantee that a file is safe. Without a configured scanner the result is
 `not_scanned` / `unknown` unless static checks found a reason for review;
 hashing and file-type detection alone never produce a clean verdict.
+`scan_status` is `scanned`, `scan_failed`, `not_scanned`, or `unsupported`.
+`verdict` is `no_known_threat_detected` (the scanner found no known threat),
+`suspicious` (static indicators or a scanner review result), `malicious`, or
+`unknown`. Scanner errors, malformed scanner responses, and timeouts never
+produce a clean verdict. Malformed files can still be submitted to ClamAV; a
+static malformed-file finding keeps an otherwise clean scan result suspicious.
 
 The combined email response includes `attachment_analysis_capabilities` so
 the taskpane can show whether uploads are enabled, which scanner is
@@ -168,16 +176,44 @@ configured, whether it is external, and the active count/size limits. File
 content results are returned only by the multipart endpoint; they do not
 replace or rerun header, URL, or model analysis.
 
-By default no antivirus scanner is configured. To use a self-hosted ClamAV
-daemon, configure `CLAMAV_HOST` and `CLAMAV_PORT` (default `3310`) to an
-operator-managed `clamd` service reachable only over a trusted private network.
-The backend uses ClamAV's `INSTREAM` protocol; no ClamAV Python package or
-VirusTotal/MalwareBazaar integration is used. Do not expose `clamd` to the
-public internet. If the configured scanner is outside the backend's trusted
-environment, also set `ATTACHMENT_SCANNER_IS_EXTERNAL=true`; the taskpane then
-requires a separate external-scanner consent and the response records whether
-the file was submitted. External submission is otherwise disabled. The user
-must consent before the backend contacts that scanner.
+By default no antivirus scanner is configured. The existing adapter uses the
+maintained ClamAV engine's `clamd` daemon over its TCP `INSTREAM` protocol; a
+Python package alone is not the engine and is not installed for scanning.
+For local development, start the official ClamAV container image:
+
+```powershell
+docker compose -f compose.clamav.yaml up -d
+docker compose -f compose.clamav.yaml ps
+$env:CLAMAV_HOST = "127.0.0.1"
+$env:CLAMAV_PORT = "3310"
+$env:CLAMAV_TIMEOUT_SECONDS = "15"
+$env:CLAMAV_HEALTH_TIMEOUT_SECONDS = "2"
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+Invoke-RestMethod http://localhost:8000/health
+```
+
+The Compose service binds port 3310 only to loopback and has a `clamdscan`
+health check. Wait for its health check to pass and confirm the API response
+has `scanner_configured: true` and `scanner_available: true` before describing
+malware scanning as enabled. A false `scanner_available` means uploads may
+still return static metadata findings, but no file is reported clean.
+
+For the currently hosted API, deploy `clamav/clamav:stable` as a private
+ClamAV Docker service in the same private network/region as the API (for
+example, a Render private service). Do not publish port 3310 publicly. Set
+`CLAMAV_HOST` to that service's private hostname and `CLAMAV_PORT=3310` in the
+backend's server-side environment configuration; set the timeout variables
+below as needed, then verify the live `/health` response. The repository has
+no deployment manifest or access to the hosted service's environment, so
+adding this local Compose service does not deploy or enable scanning remotely.
+
+Do not expose `clamd` to the public internet. If the configured scanner is
+outside the backend's trusted environment, also set
+`ATTACHMENT_SCANNER_IS_EXTERNAL=true`; the taskpane then requires a separate
+external-scanner consent and each result records whether bytes were submitted.
+External submission is otherwise disabled. The user must consent before the
+backend sends file contents to that scanner. The backend does not submit
+attachments to VirusTotal, MalwareBazaar, or another external service.
 
 Configurable defaults and limits:
 
@@ -192,7 +228,8 @@ Configurable defaults and limits:
 | `ATTACHMENT_RATE_LIMIT_WINDOW_SECONDS` | 60 | In-process rate-limit window |
 | `CLAMAV_HOST` | unset | ClamAV service hostname; unset means scanner unavailable |
 | `CLAMAV_PORT` | 3310 | ClamAV `clamd` TCP port |
-| `CLAMAV_TIMEOUT_SECONDS` | 15 | Per-file scanner timeout |
+| `CLAMAV_TIMEOUT_SECONDS` | 15 | Overall per-file scanner socket-operation deadline |
+| `CLAMAV_HEALTH_TIMEOUT_SECONDS` | 2 | ClamAV `PING` probe timeout |
 | `ATTACHMENT_SCANNER_IS_EXTERNAL` | false | Require explicit external-scanner consent |
 | `ATTACHMENT_ARCHIVE_MAX_FILES` | 100 | Nested ZIP entries inspected |
 | `ATTACHMENT_ARCHIVE_MAX_EXPANDED_BYTES` | 50,000,000 | Maximum expanded ZIP content inspected |
@@ -201,12 +238,19 @@ Configurable defaults and limits:
 
 The rate limiter is process-local; multi-worker or multi-instance production
 deployments must also enforce a shared per-user/IP limit at their authenticated
-gateway. Configure the backend's temporary directory with private OS
-permissions. Multipart parsing uses request-scoped temporary spooling; the
-form is closed after analysis (including error responses), and this application
-does not persist uploaded files or log their contents. OS temporary storage,
-swap, backups, and infrastructure snapshots remain subject to operator
-controls.
+gateway. Multipart parsing can spool uploads to request-scoped temporary files;
+the API closes the form and those files on normal completion, errors, request
+timeouts, and cancellation (the multipart parser also closes partial files if
+parsing itself fails). The handler reads each file into memory, performs
+bounded static checks, and streams it to `clamd` without creating a separate
+application staging file. The ASGI form's spool is removed by closing its
+temporary file; a cancelled `asyncio.to_thread` scan can continue holding its
+in-memory bytes until the bounded ClamAV operation exits. This application
+does not persist attachment bytes in a database or permanent application
+storage and does not log file contents. ClamAV may use engine-managed
+temporary storage; OS temporary storage, memory, swap, backups, and
+infrastructure snapshots remain subject to operator controls. Ordinary
+temporary-file cleanup is not secure erasure.
 
 The Outlook client uses `getAttachmentContentAsync` only when Office.js reports
 Mailbox requirement set 1.8 and the method is available. The add-in manifest
@@ -309,8 +353,10 @@ python -m pytest -q
 Tests use synthetic headers, synthetic files, mocked scanner results, and the
 existing model artifacts for API contract checks. They cover upload
 authentication, file/count/request limits, filename sanitation, SHA-256,
-type/MIME mismatches, scanner outcomes, external-consent gating, malformed
-archives, and nested archive limits. They also cover exact authserv-id
+type/MIME mismatches, scanner outcomes and health probes, external-consent
+gating, multipart spool cleanup on success/failure/timeout/cancellation and
+unexpected exceptions, malformed archives, and nested archive limits. They
+also cover exact authserv-id
 matching, independent SPF/DKIM/DMARC
 clauses, malformed and untrusted reports, comments/quoted/folded/duplicate
 fields, SPF result states, conflicting/multiple DKIM results, ARC parsing
